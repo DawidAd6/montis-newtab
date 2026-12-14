@@ -1,0 +1,131 @@
+:root {
+  /* Photo Match dynamic OKLCH seed (overridden on frame 0 by boot.js and on wallpaper switch) */
+  --pm-h: 34;
+  --pm-c: 0.095;
+  --pm-l: 0.62;
+  --pm-wall-l: 0.48;
+
+  /* Delicate adaptive dark-tint alphas for luminous macOS Tahoe Liquid Glass */
+  --glass-panel-alpha: 0.22;
+  --glass-pill-alpha: 0.14;
+  --scrim-alpha: 0.20;
+
+  /* Effective clamped dark tint so cached/bright scenes stay clear glass, never coal */
+  --glass-panel-tint: clamp(0.16, var(--glass-panel-alpha, 0.22), 0.30);
+  --glass-pill-tint: clamp(0.10, var(--glass-pill-alpha, 0.14), 0.22);
+
+  /* Derived Photo Match colors (using oklab mixing with neutrals to avoid Chromium low-chroma oklch hue bug) */
+  --pm-accent: oklch(var(--pm-l) var(--pm-c) var(--pm-h));
+  --pm-accent-soft: color-mix(in oklab, var(--pm-accent) 24%, transparent);
+  --pm-accent-strong: color-mix(in oklab, var(--pm-accent) 82%, white 18%);
+  --pm-base-bg: oklch(0.16 calc(var(--pm-c) * 0.28) var(--pm-h));
+
+  /* Luminous Liquid Glass fills: airy white glass (0.12) over delicate adaptive dark tint (0.22) */
+  --glass-panel-bg:
+    linear-gradient(
+      160deg,
+      rgba(255, 255, 255, 0.14) 0%,
+      rgba(255, 255, 255, 0.09) 52%,
+      rgba(255, 255, 255, 0.12) 100%
+    ),
+    rgba(15, 20, 28, var(--glass-panel-tint));
+
+  --glass-pill-bg:
+    linear-gradient(
+      160deg,
+      rgba(255, 255, 255, 0.16) 0%,
+      rgba(255, 255, 255, 0.10) 100%
+    ),
+    rgba(15, 20, 28, var(--glass-pill-tint));
+
+  --glass-pill-bg-hover:
+    linear-gradient(
+      160deg,
+      rgba(255, 255, 255, 0.24) 0%,
+      rgba(255, 255, 255, 0.15) 100%
+    ),
+    rgba(15, 20, 28, var(--glass-pill-tint));
+
+  --glass-button-bg:
+    linear-gradient(
+      160deg,
+      rgba(255, 255, 255, 0.14) 0%,
+      rgba(255, 255, 255, 0.09) 100%
+    ),
+    rgba(15, 20, 28, var(--glass-pill-tint));
+
+  --glass-button-bg-hover:
+    linear-gradient(
+      160deg,
+      rgba(255, 255, 255, 0.22) 0%,
+      rgba(255, 255, 255, 0.14) 100%
+    ),
+    rgba(15, 20, 28, var(--glass-pill-tint));
+
+  /* Directional specular rim (bright top-left 0.65 -> fading sides 0.08 -> subtle bottom-right 0.28) */
+  --glass-border-grad: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.65) 0%,
+    rgba(255, 255, 255, 0.22) 24%,
+    rgba(255, 255, 255, 0.08) 52%,
+    rgba(255, 255, 255, 0.08) 72%,
+    rgba(255, 255, 255, 0.28) 100%
+  );
+
+  /* Soft ambient shadows */
+  --glass-shadow-panel:
+    0 16px 40px -10px rgba(0, 0, 0, 0.28),
+    0 2px 10px rgba(0, 0, 0, 0.12),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.22);
+
+  --glass-shadow-pill:
+    0 8px 22px -6px rgba(0, 0, 0, 0.22),
+    0 2px 6px rgba(0, 0, 0, 0.10),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.28);
+
+  /* Typography & layout geometry */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif;
+  --text-primary: rgb(255 255 255 / 0.98);
+  --text-secondary: rgb(255 255 255 / 0.82);
+  --text-muted: rgb(255 255 255 / 0.62);
+  --text-shadow-hero: 0 2px 24px rgb(0 0 0 / 0.28), 0 1px 4px rgb(0 0 0 / 0.22);
+  --text-shadow-subtle: 0 1px 6px rgb(0 0 0 / 0.38);
+  --text-shadow-glass: 0 1px 3px rgba(0, 0, 0, 0.35);
+
+  /* Motion */
+  --ease-glass: cubic-bezier(0.22, 1, 0.36, 1);
+  --duration-fast: 150ms;
+  --duration-base: 240ms;
+
+  /* Radii */
+  --radius-panel: 24px;
+  --radius-pill: 9999px;
+  --radius-button: 12px;
+}
+
+/* Performance Mode / Reduced Transparency overrides */
+:root[data-reduced-transparency='true'] {
+  --glass-panel-bg: rgba(20, 25, 34, 0.84);
+  --glass-pill-bg: rgba(20, 25, 34, 0.72);
+  --glass-pill-bg-hover: rgba(32, 39, 52, 0.82);
+  --glass-button-bg: rgba(22, 28, 38, 0.76);
+  --glass-button-bg-hover: rgba(34, 42, 56, 0.86);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --duration-fast: 0ms;
+    --duration-base: 0ms;
+  }
+}
+
+@media (forced-colors: active) {
+  :root {
+    --glass-panel-bg: Canvas;
+    --glass-pill-bg: Canvas;
+    --glass-button-bg: ButtonFace;
+    --text-primary: CanvasText;
+    --text-secondary: CanvasText;
+    --text-muted: GrayText;
+  }
+}

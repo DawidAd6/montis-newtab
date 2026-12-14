@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>New Tab</title>
+    <link rel="icon" href="./icons/icon-32.png" type="image/png" />
+    <style>
+      *, *::before, *::after {
+        box-sizing: border-box;
+      }
+      html, body, #root {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+      }
+      html {
+        color-scheme: dark;
+        background-color: #13151a;
+        color: #ffffff;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif;
+        -webkit-font-smoothing: antialiased;
+        text-rendering: optimizeLegibility;
+      }
+      #boot-lqip {
+        position: fixed;
+        inset: -32px;
+        z-index: 0;
+        background-color: var(--pm-base-bg, #13151a);
+        background-image: var(--boot-lqip, none);
+        background-size: cover;
+        background-position: center;
+        filter: blur(26px) saturate(1.15);
+        transform: scale(1.06);
+        pointer-events: none;
+        will-change: opacity;
+      }
+      #root {
+        position: relative;
+        z-index: 1;
+      }
+    </style>
+    <script src="./boot.js"></script>
+  </head>
+  <body>
+    <div id="boot-lqip" aria-hidden="true"></div>
+    <div id="root"></div>
+    <script type="module" src="/src/newtab/main.tsx"></script>
+  </body>
+</html>

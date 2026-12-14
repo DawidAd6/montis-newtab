@@ -1,0 +1,99 @@
+@import "tailwindcss";
+@import "./tokens.css";
+@import "./fonts.css";
+@import "./glass.css";
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    color: var(--text-primary);
+    user-select: none;
+    background: transparent;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+    color: inherit;
+  }
+
+  input,
+  textarea {
+    user-select: text;
+  }
+
+  :focus-visible {
+    outline: 2px solid color-mix(in oklab, var(--pm-accent-strong) 80%, white 20%);
+    outline-offset: 2px;
+  }
+}
+
+/* Adaptive wallpaper protective scrim (preserves crisp white typography on bright skies) */
+.wallpaper-scrim {
+  background:
+    linear-gradient(
+      180deg,
+      rgb(0 0 0 / calc(var(--scrim-alpha) * 1.15)) 0%,
+      rgb(0 0 0 / calc(var(--scrim-alpha) * 0.25)) 22%,
+      rgb(0 0 0 / calc(var(--scrim-alpha) * 0.15)) 48%,
+      rgb(0 0 0 / calc(var(--scrim-alpha) * 0.35)) 78%,
+      rgb(0 0 0 / calc(var(--scrim-alpha) * 1.25)) 100%
+    ),
+    radial-gradient(
+      ellipse 62% 44% at 50% 50%,
+      rgb(0 0 0 / calc(var(--scrim-alpha) * 0.85)) 0%,
+      transparent 75%
+    );
+}
+
+/* Hero clock & greeting matching screenshot proportions */
+.hero-clock {
+  font-size: clamp(5.5rem, 11.2vw, 10.5rem);
+  font-weight: 500;
+  line-height: 0.96;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  text-shadow: var(--text-shadow-hero);
+}
+
+.hero-greeting {
+  font-size: clamp(1.75rem, 3.4vw, 3.375rem);
+  font-weight: 500;
+  line-height: 1.18;
+  letter-spacing: -0.015em;
+  text-shadow: var(--text-shadow-hero);
+}
+
+/* Subtle glass scrollbars inside Settings / popovers */
+.glass-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.glass-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.glass-scroll::-webkit-scrollbar-thumb {
+  background: rgb(255 255 255 / 0.22);
+  border-radius: 999px;
+}
+.glass-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgb(255 255 255 / 0.36);
+}
+
+/* Liquid glass popover entrance */
+@keyframes glass-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-glass-in {
+  animation: glass-pop-in var(--duration-base) var(--ease-glass) both;
+}

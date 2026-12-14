@@ -1,0 +1,1087 @@
+import { cacheAndAnalyzeWallpaper, fetchBingCatalog } from '../shared/api/bing';
+import { fetchUnsplashCatalog } from '../shared/api/unsplash';
+import { fetchOpenMeteoWeather } from '../shared/api/weather';
+import { DEFAULT_PERSISTED_STATE, FALLBACK_WALLPAPERS } from '../shared/defaults';
+import {
+  clampPomodoroConfig,
+  getNextPomodoroPhase,
+  getPomodoroDurationMs,
+  getPomodoroPhaseLabel,
+} from '../shared/pomodoro';
+import {
+  buildDnrRulesForDomains,
+  getSiteBlockerStatus,
+  normalizeDomain,
+  SITE_BLOCKER_RULE_ID_BASE,
+  SITE_BLOCKER_RULE_ID_MAX,
+  SNOOZE_DURATION_MINUTES,
+} from '../shared/siteBlocker';
+import {
+  mergeSoundMixerState,
+  readSessionSoundState,
+  writeSessionSoundState,
+} from '../shared/sounds';
+import {
+  mergeWithDefaults,
+  readPersistedState,
+  STORAGE_KEY,
+  writePersistedState,
+} from '../shared/storage';
+import { mergeTabStashes } from '../shared/tabStash';
+import type {
+  OffscreenMessage,
+  PersistedAppState,
+  PomodoroConfig,
+  PomodoroPhase,
+  PomodoroState,
+  RuntimeMessage,
+  RuntimeResponse,
+  SoundMixerState,
+  TabStashCollection,
+  WallpaperItem,
+} from '../shared/types';
+import { pruneWallpaperBlobs } from '../shared/wallpaperDb';
+
+const ALARM_WEATHER = 'montis-refresh-weather';
+const ALARM_WALLPAPERS = 'montis-refresh-wallpapers';
+const ALARM_POMODORO = 'montis-pomodoro-end';
+const ALARM_BLOCKER_SNOOZE = 'montis-blocker-snooze';
+const OFFSCREEN_DOCUMENT_PATH = 'offscreen.html';
+const WEATHER_TTL_MS = 15 * 60 * 1000;
+
+// Serializes all chrome.storage.local read-modify-write mutations inside the Service Worker
+// so concurrent alarms, weather refreshes, wallpaper syncs, and Pomodoro actions never clobber each other.
+let storageMutex: Promise<unknown> = Promise.resolve();
+let blockerMutex: Promise<unknown> = Promise.resolve();
+let soundMutex: Promise<unknown> = Promise.resolve();
+let soundGeneration = 0;
+let creatingOffscreen: Promise<void> | null = null;
+
+function withStorageLock<T>(task: () => Promise<T>): Promise<T> {
+  const next = storageMutex.then(task, task);
+  storageMutex = next.catch(() => {});
+  return next;
+}
+
+function withBlockerLock<T>(task: () => Promise<T>): Promise<T> {
+  const next = blockerMutex.then(task, task);
+  blockerMutex = next.catch(() => {});
+  return next;
+}
+
+function withSoundLock<T>(task: () => Promise<T>): Promise<T> {
+  const next = soundMutex.then(task, task);
+  soundMutex = next.catch(() => {});
+  return next;
+}
+
+function mutatePersistedState(
+  updater: (current: PersistedAppState) => PersistedAppState
+): Promise<PersistedAppState> {
+  return withStorageLock(async () => {
+    const current = await readPersistedState();
+    const next = updater(current);
+    await writePersistedState(next);
+    return next;
+  });
+}
+
+async function ensureAlarms(): Promise<void> {
+  const existing = await chrome.alarms.getAll();
+  const names = new Set(existing.map((a) => a.name));
+
+  if (!names.has(ALARM_WEATHER)) {
+    await chrome.alarms.create(ALARM_WEATHER, { periodInMinutes: 20 });
+  }
+  if (!names.has(ALARM_WALLPAPERS)) {
+    await chrome.alarms.create(ALARM_WALLPAPERS, { periodInMinutes: 360 });
+  }
+}
+
+async function refreshWeather(force = false): Promise<PersistedAppState> {
+  const state = await readPersistedState();
+  const cache = state.weatherCache;
+  const loc = state.settings.weatherLocation;
+
+  const hasProFields = Boolean(cache?.hourly?.length && cache?.daily?.length);
+  const isFresh =
+    cache &&
+    hasProFields &&
+    cache.locationName === loc.name &&
+    Date.now() - cache.fetchedAt < WEATHER_TTL_MS;
+
+  if (!force && isFresh) {
+    return state;
+  }
+
+  const weather = await fetchOpenMeteoWeather(loc);
+  return mutatePersistedState((latest) => ({
+    ...latest,
+    weatherCache: weather,
+  }));
+}
+
+function buildMergedCatalog(
+  existingCatalog: WallpaperItem[],
+  incoming: WallpaperItem[],
+  incomingSource: 'bing' | 'unsplash'
+): WallpaperItem[] {
+  const existingById = new Map(existingCatalog.map((w) => [w.id, w]));
+
+  const customItems = existingCatalog.filter((w) => w.source === 'custom');
+  const otherRemoteItems = existingCatalog.filter(
+    (w) => w.source !== incomingSource && w.source !== 'custom' && w.source !== 'fallback'
+  );
+
+  const mergedIncoming: WallpaperItem[] = incoming.map((item) => {
+    const prev = existingById.get(item.id);
+    if (!prev) return item;
+    return {
+      ...item,
+      lqip: prev.lqip,
+      palette: prev.palette,
+    };
+  });
+
+  const fallbacks = FALLBACK_WALLPAPERS.map((fb) => existingById.get(fb.id) ?? fb);
+
+  // Deduplicate by id while preserving priority order: custom -> fresh incoming -> other remote -> fallbacks
+  const seen = new Set<string>();
+  const combined: WallpaperItem[] = [];
+  for (const list of [customItems, mergedIncoming, otherRemoteItems, fallbacks]) {
+    for (const item of list) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      combined.push(item);
+    }
+  }
+  return combined;
+}
+
+async function finalizeWallpaperSync(
+  incoming: WallpaperItem[],
+  source: 'bing' | 'unsplash',
+  forceSwitchToLatest: boolean
+): Promise<PersistedAppState> {
+  const state = await readPersistedState();
+  if (incoming.length === 0) return state;
+
+  const catalog = buildMergedCatalog(state.wallpaperCatalog, incoming, source);
+
+  let activeWallpaperId = state.activeWallpaperId;
+  const pinnedId = state.pinnedWallpaperId;
+  const isPinnedValid = Boolean(pinnedId && catalog.some((w) => w.id === pinnedId));
+  const isOnFallback = FALLBACK_WALLPAPERS.some((fb) => fb.id === activeWallpaperId);
+  const firstIncoming = catalog.find((w) => w.source === source) ?? catalog[0];
+
+  if (!isPinnedValid) {
+    if (
+      forceSwitchToLatest ||
+      isOnFallback ||
+      !catalog.some((w) => w.id === activeWallpaperId)
+    ) {
+      activeWallpaperId = firstIncoming.id;
+    }
+  } else if (!catalog.some((w) => w.id === activeWallpaperId)) {
+    activeWallpaperId = pinnedId!;
+  }
+
+  // Download + decode via createImageBitmap + analyze active wallpaper in IndexedDB (outside lock)
+  const activeIdx = catalog.findIndex((w) => w.id === activeWallpaperId);
+  let analyzedActive: WallpaperItem | null = null;
+  if (activeIdx >= 0 && catalog[activeIdx].source !== 'custom') {
+    try {
+      analyzedActive = await cacheAndAnalyzeWallpaper(catalog[activeIdx]);
+      catalog[activeIdx] = analyzedActive;
+    } catch (err) {
+      console.warn(`[SW] Failed to cache active ${source} wallpaper:`, err);
+    }
+  }
+
+  // Re-merge against the latest catalog inside the lock so concurrent custom uploads/deletes/pins are preserved
+  const nextState = await mutatePersistedState((latestBeforeWrite) => {
+    const freshCatalog = buildMergedCatalog(latestBeforeWrite.wallpaperCatalog, incoming, source).map(
+      (item) => (analyzedActive && item.id === analyzedActive.id ? analyzedActive : item)
+    );
+    const latestPinned = latestBeforeWrite.pinnedWallpaperId;
+    const latestPinnedValid = Boolean(
+      latestPinned && freshCatalog.some((w) => w.id === latestPinned)
+    );
+    const latestActiveValid = freshCatalog.some(
+      (w) => w.id === latestBeforeWrite.activeWallpaperId
+    );
+    const latestOnFallback = FALLBACK_WALLPAPERS.some(
+      (fb) => fb.id === latestBeforeWrite.activeWallpaperId
+    );
+    const firstFreshIncoming = freshCatalog.find((w) => w.source === source) ?? freshCatalog[0];
+
+    let resolvedActiveId = latestBeforeWrite.activeWallpaperId;
+    if (!latestPinnedValid) {
+      if (forceSwitchToLatest || latestOnFallback || !latestActiveValid) {
+        resolvedActiveId = firstFreshIncoming.id;
+      }
+    } else if (!latestActiveValid) {
+      resolvedActiveId = latestPinned!;
+    }
+
+    return {
+      ...latestBeforeWrite,
+      activeWallpaperId: resolvedActiveId,
+      wallpaperCatalog: freshCatalog,
+    };
+  });
+
+  // Prune stale IndexedDB blobs (never deletes custom uploads) and prefetch upcoming remote wallpaper
+  await pruneWallpaperBlobs(new Set(nextState.wallpaperCatalog.map((w) => w.id)));
+  const resolvedIdx = nextState.wallpaperCatalog.findIndex(
+    (w) => w.id === nextState.activeWallpaperId
+  );
+  const nextIdx = (Math.max(0, resolvedIdx) + 1) % nextState.wallpaperCatalog.length;
+  const upcoming = nextState.wallpaperCatalog[nextIdx];
+  if (upcoming && (upcoming.source === 'bing' || upcoming.source === 'unsplash')) {
+    try {
+      const analyzed = await cacheAndAnalyzeWallpaper(upcoming);
+      await mutatePersistedState((fresh) => ({
+        ...fresh,
+        wallpaperCatalog: fresh.wallpaperCatalog.map((w) =>
+          w.id === analyzed.id ? analyzed : w
+        ),
+      }));
+    } catch {
+      // Best-effort prefetch
+    }
+  }
+
+  return nextState;
+}
+
+async function refreshBingWallpapers(forceSwitchToLatest = false): Promise<PersistedAppState> {
+  const freshBing = await fetchBingCatalog();
+  return finalizeWallpaperSync(freshBing, 'bing', forceSwitchToLatest);
+}
+
+async function refreshUnsplashWallpapers(forceSwitchToLatest = false): Promise<PersistedAppState> {
+  const state = await readPersistedState();
+  const key = state.settings.unsplashAccessKey.trim();
+  if (!key) {
+    throw new Error('Add your Unsplash Access Key in Settings first.');
+  }
+  const freshUnsplash = await fetchUnsplashCatalog(key, state.settings.unsplashQuery);
+  return finalizeWallpaperSync(freshUnsplash, 'unsplash', forceSwitchToLatest);
+}
+
+async function switchToNextWallpaper(): Promise<WallpaperItem> {
+  const state = await readPersistedState();
+  const catalog = [...state.wallpaperCatalog];
+  if (catalog.length === 0) {
+    throw new Error('Wallpaper catalog is empty');
+  }
+
+  const currentIndex = catalog.findIndex((w) => w.id === state.activeWallpaperId);
+  const nextIndex = (currentIndex + 1) % catalog.length;
+  let target = catalog[nextIndex];
+
+  if (target.source !== 'custom') {
+    try {
+      target = await cacheAndAnalyzeWallpaper(target);
+      catalog[nextIndex] = target;
+    } catch (err) {
+      console.warn('[SW] Could not fetch target wallpaper, using metadata/fallback:', err);
+    }
+  }
+
+  const updatedState = await mutatePersistedState((latest) => {
+    const existsInLatest = latest.wallpaperCatalog.some((w) => w.id === target.id);
+    return {
+      ...latest,
+      activeWallpaperId: existsInLatest ? target.id : latest.activeWallpaperId,
+      wallpaperCatalog: latest.wallpaperCatalog.map((w) => (w.id === target.id ? target : w)),
+    };
+  });
+
+  // Pre-warm the one after next in the background
+  const latestCatalog = updatedState.wallpaperCatalog;
+  const latestActiveIndex = latestCatalog.findIndex((w) => w.id === updatedState.activeWallpaperId);
+  const prefetchIndex = (Math.max(0, latestActiveIndex) + 1) % latestCatalog.length;
+  const upcoming = latestCatalog[prefetchIndex];
+  if (upcoming && (upcoming.source === 'bing' || upcoming.source === 'unsplash')) {
+    cacheAndAnalyzeWallpaper(upcoming)
+      .then((analyzed) =>
+        mutatePersistedState((fresh) => ({
+          ...fresh,
+          wallpaperCatalog: fresh.wallpaperCatalog.map((w) =>
+            w.id === analyzed.id ? analyzed : w
+          ),
+        }))
+      )
+      .catch(() => {});
+  }
+
+  return target;
+}
+
+// ============================================================================
+// Pomodoro Engine (100% endTimestamp + chrome.alarms + chrome.notifications)
+// ============================================================================
+
+async function notifyPomodoroCompleted(
+  finishedPhase: PomodoroPhase,
+  nextPhase: PomodoroPhase,
+  completedWorkSessions: number
+): Promise<void> {
+  if (!chrome.notifications?.create) return;
+
+  const isWorkDone = finishedPhase === 'work';
+  const title = isWorkDone ? 'Focus session complete' : `${getPomodoroPhaseLabel(finishedPhase)} complete`;
+  const nextLabel = getPomodoroPhaseLabel(nextPhase);
+  const message = isWorkDone
+    ? `Nice work! Completed ${completedWorkSessions} session${completedWorkSessions === 1 ? '' : 's'}. Ready for ${nextLabel}.`
+    : `Break finished. Ready to start ${nextLabel}.`;
+
+  try {
+    await chrome.notifications.create(`montis-pomodoro-${Date.now()}`, {
+      type: 'basic',
+      iconUrl: chrome.runtime.getURL('icons/icon-128.png'),
+      title,
+      message,
+      priority: 2,
+    });
+  } catch (err) {
+    console.warn('[SW] Failed to show Pomodoro notification:', err);
+  }
+}
+
+async function savePomodoroState(
+  updater: (current: PomodoroState) => PomodoroState
+): Promise<PomodoroState> {
+  const next = await mutatePersistedState((state) => ({
+    ...state,
+    pomodoro: updater(state.pomodoro),
+  }));
+  return next.pomodoro;
+}
+
+async function startPomodoro(): Promise<PomodoroState> {
+  const result = await withStorageLock(async () => {
+    const state = await readPersistedState();
+    const p = state.pomodoro;
+    if (p.status === 'running' && p.endTimestamp && p.endTimestamp > Date.now()) {
+      await chrome.alarms.create(ALARM_POMODORO, { when: p.endTimestamp });
+      return p;
+    }
+
+    const duration =
+      p.status === 'paused' && p.remainingMs > 0
+        ? p.remainingMs
+        : getPomodoroDurationMs(p.phase, p.config);
+    const endTimestamp = Date.now() + duration;
+
+    const nextPomodoro: PomodoroState = {
+      ...p,
+      status: 'running',
+      endTimestamp,
+      remainingMs: duration,
+    };
+
+    await writePersistedState({
+      ...state,
+      pomodoro: nextPomodoro,
+    });
+    await chrome.alarms.clear(ALARM_POMODORO);
+    await chrome.alarms.create(ALARM_POMODORO, { when: endTimestamp });
+    return nextPomodoro;
+  });
+
+  await syncSiteBlockerRules();
+  return result;
+}
+
+async function pausePomodoro(): Promise<PomodoroState> {
+  const result = await withStorageLock(async () => {
+    await chrome.alarms.clear(ALARM_POMODORO);
+    const state = await readPersistedState();
+    const p = state.pomodoro;
+    let nextPomodoro: PomodoroState;
+    if (p.status !== 'running' || !p.endTimestamp) {
+      nextPomodoro = {
+        ...p,
+        status: p.status === 'idle' ? 'idle' : 'paused',
+        endTimestamp: null,
+      };
+    } else {
+      const remainingMs = Math.max(0, p.endTimestamp - Date.now());
+      nextPomodoro = {
+        ...p,
+        status: remainingMs > 0 ? 'paused' : 'idle',
+        endTimestamp: null,
+        remainingMs: remainingMs > 0 ? remainingMs : getPomodoroDurationMs(p.phase, p.config),
+      };
+    }
+    await writePersistedState({ ...state, pomodoro: nextPomodoro });
+    return nextPomodoro;
+  });
+
+  await syncSiteBlockerRules();
+  return result;
+}
+
+async function resetPomodoro(): Promise<PomodoroState> {
+  const result = await withStorageLock(async () => {
+    await chrome.alarms.clear(ALARM_POMODORO);
+    const state = await readPersistedState();
+    const nextPomodoro: PomodoroState = {
+      ...state.pomodoro,
+      status: 'idle',
+      endTimestamp: null,
+      remainingMs: getPomodoroDurationMs(state.pomodoro.phase, state.pomodoro.config),
+    };
+    await writePersistedState({ ...state, pomodoro: nextPomodoro });
+    return nextPomodoro;
+  });
+
+  await syncSiteBlockerRules();
+  return result;
+}
+
+async function setPomodoroPhase(phase: PomodoroPhase): Promise<PomodoroState> {
+  const result = await withStorageLock(async () => {
+    await chrome.alarms.clear(ALARM_POMODORO);
+    const state = await readPersistedState();
+    const nextPomodoro: PomodoroState = {
+      ...state.pomodoro,
+      phase,
+      status: 'idle',
+      endTimestamp: null,
+      remainingMs: getPomodoroDurationMs(phase, state.pomodoro.config),
+    };
+    await writePersistedState({ ...state, pomodoro: nextPomodoro });
+    return nextPomodoro;
+  });
+
+  await syncSiteBlockerRules();
+  return result;
+}
+
+async function updatePomodoroConfig(patch: Partial<PomodoroConfig>): Promise<PomodoroState> {
+  return savePomodoroState((p) => {
+    const config = clampPomodoroConfig({ ...p.config, ...patch });
+    const phaseDuration = getPomodoroDurationMs(p.phase, config);
+    return {
+      ...p,
+      config,
+      remainingMs:
+        p.status === 'idle'
+          ? phaseDuration
+          : p.status === 'paused'
+            ? Math.min(p.remainingMs, phaseDuration)
+            : p.remainingMs,
+    };
+  });
+}
+
+async function togglePomodoroCenter(showInCenter: boolean): Promise<PomodoroState> {
+  return savePomodoroState((p) => ({
+    ...p,
+    showInCenter,
+  }));
+}
+
+async function checkAndCompletePomodoro(): Promise<PomodoroState> {
+  let notificationPayload: {
+    finishedPhase: PomodoroPhase;
+    nextPhase: PomodoroPhase;
+    completedWorkSessions: number;
+    chimeEnabled: boolean;
+  } | null = null;
+
+  const result = await withStorageLock(async () => {
+    const state = await readPersistedState();
+    const p = state.pomodoro;
+    if (p.status !== 'running' || !p.endTimestamp) {
+      return p;
+    }
+
+    // Allow 1.5s tolerance for alarm jitter
+    if (Date.now() < p.endTimestamp - 1500) {
+      return p;
+    }
+
+    await chrome.alarms.clear(ALARM_POMODORO);
+    const finishedPhase = p.phase;
+    const { nextPhase, nextCompletedWorkSessions } = getNextPomodoroPhase(
+      finishedPhase,
+      p.completedWorkSessions,
+      p.config.longBreakInterval
+    );
+
+    const nextPomodoro: PomodoroState = {
+      ...p,
+      phase: nextPhase,
+      status: 'idle',
+      endTimestamp: null,
+      remainingMs: getPomodoroDurationMs(nextPhase, p.config),
+      completedWorkSessions: nextCompletedWorkSessions,
+    };
+
+    await writePersistedState({
+      ...state,
+      pomodoro: nextPomodoro,
+    });
+
+    notificationPayload = {
+      finishedPhase,
+      nextPhase,
+      completedWorkSessions: nextCompletedWorkSessions,
+      chimeEnabled: p.config.chimeEnabled,
+    };
+    return nextPomodoro;
+  });
+
+  if (notificationPayload) {
+    const { finishedPhase, nextPhase, completedWorkSessions, chimeEnabled } = notificationPayload;
+    await Promise.allSettled([
+      syncSiteBlockerRules(),
+      notifyPomodoroCompleted(finishedPhase, nextPhase, completedWorkSessions),
+      chimeEnabled
+        ? playPomodoroChime(finishedPhase === 'work' ? 'workComplete' : 'breakComplete')
+        : Promise.resolve(),
+    ]);
+  }
+
+  return result;
+}
+
+async function reconcilePomodoroAlarm(): Promise<void> {
+  const state = await readPersistedState();
+  const p = state.pomodoro;
+  if (p.status !== 'running' || !p.endTimestamp) return;
+
+  if (Date.now() >= p.endTimestamp - 1500) {
+    await checkAndCompletePomodoro();
+  } else {
+    await chrome.alarms.create(ALARM_POMODORO, { when: p.endTimestamp });
+  }
+}
+
+// ============================================================================
+// Focus Sounds & Chime Engine (chrome.offscreen + chrome.storage.session)
+// ============================================================================
+
+async function hasOffscreenDocument(): Promise<boolean> {
+  if (!chrome.runtime?.getContexts) return false;
+  const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH);
+  const contexts = await chrome.runtime.getContexts({
+    contextTypes: ['OFFSCREEN_DOCUMENT' as chrome.runtime.ContextType],
+    documentUrls: [offscreenUrl],
+  });
+  return contexts.length > 0;
+}
+
+async function ensureOffscreenDocument(): Promise<void> {
+  if (creatingOffscreen) {
+    return creatingOffscreen;
+  }
+
+  const pending = (async () => {
+    if (await hasOffscreenDocument()) return;
+    try {
+      await chrome.offscreen.createDocument({
+        url: OFFSCREEN_DOCUMENT_PATH,
+        reasons: [chrome.offscreen.Reason.AUDIO_PLAYBACK],
+        justification:
+          'Play offline procedural Focus Sounds, custom ambient loops, and Pomodoro completion chimes.',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.toLowerCase().includes('single offscreen')) {
+        throw err;
+      }
+    }
+  })().finally(() => {
+    if (creatingOffscreen === pending) {
+      creatingOffscreen = null;
+    }
+  });
+
+  creatingOffscreen = pending;
+  return pending;
+}
+
+async function sendOffscreenMessage(
+  message: OffscreenMessage,
+  createIfMissing = true
+): Promise<RuntimeResponse> {
+  if (createIfMissing) {
+    await ensureOffscreenDocument();
+  } else if (!(await hasOffscreenDocument())) {
+    return { ok: true };
+  }
+
+  // Retry briefly if the newly-created offscreen ES module is still registering its onMessage listener
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const res = (await chrome.runtime.sendMessage(message)) as RuntimeResponse | undefined;
+      if (res && res.ok === false) {
+        throw new Error(res.error || 'Offscreen audio engine returned an error.');
+      }
+      return res ?? { ok: true };
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.includes('Receiving end does not exist') || attempt === 4) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 60 * (attempt + 1)));
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
+async function getReconciledSoundState(): Promise<SoundMixerState> {
+  return withSoundLock(async () => {
+    const sessionState = await readSessionSoundState();
+    if (sessionState.isPlaying) {
+      const alive = await hasOffscreenDocument();
+      if (!alive) {
+        const reconciled: SoundMixerState = { ...sessionState, isPlaying: false };
+        await writeSessionSoundState(reconciled);
+        return reconciled;
+      }
+    }
+    return sessionState;
+  });
+}
+
+async function updateSoundMixer(incoming: SoundMixerState): Promise<SoundMixerState> {
+  const myGen = ++soundGeneration;
+  const sanitized = mergeSoundMixerState(incoming);
+
+  return withSoundLock(async () => {
+    // Coalesce superseded rapid slider/toggle requests so stale values never clobber newer ones
+    if (myGen !== soundGeneration) {
+      return readSessionSoundState();
+    }
+
+    await writeSessionSoundState(sanitized);
+
+    if (sanitized.isPlaying) {
+      const persisted = await readPersistedState();
+      if (myGen !== soundGeneration) {
+        return readSessionSoundState();
+      }
+      await ensureOffscreenDocument();
+      // Critical: if SOUND_STOP or a newer SOUND_UPDATE_MIXER arrived while creating offscreen, abort this stale sync
+      if (myGen !== soundGeneration) {
+        return readSessionSoundState();
+      }
+      const customTrackIds = persisted.customSounds.map((s) => s.id);
+      await sendOffscreenMessage(
+        {
+          target: 'offscreen',
+          type: 'OFFSCREEN_AUDIO_SYNC',
+          state: sanitized,
+          customTrackIds,
+        },
+        false
+      );
+    } else {
+      await sendOffscreenMessage(
+        {
+          target: 'offscreen',
+          type: 'OFFSCREEN_AUDIO_STOP',
+        },
+        false
+      );
+    }
+
+    return sanitized;
+  });
+}
+
+async function stopSoundMixer(): Promise<SoundMixerState> {
+  const myGen = ++soundGeneration;
+
+  return withSoundLock(async () => {
+    if (myGen !== soundGeneration) {
+      return readSessionSoundState();
+    }
+    const current = await readSessionSoundState();
+    const stopped: SoundMixerState = { ...current, isPlaying: false };
+    await writeSessionSoundState(stopped);
+    await sendOffscreenMessage(
+      {
+        target: 'offscreen',
+        type: 'OFFSCREEN_AUDIO_STOP',
+      },
+      false
+    );
+    return stopped;
+  });
+}
+
+async function playPomodoroChime(variant: 'workComplete' | 'breakComplete'): Promise<void> {
+  try {
+    await sendOffscreenMessage(
+      {
+        target: 'offscreen',
+        type: 'OFFSCREEN_PLAY_CHIME',
+        variant,
+      },
+      true
+    );
+  } catch (err) {
+    console.warn('[SW] Failed to play Pomodoro chime:', err);
+  }
+}
+
+// ============================================================================
+// Site Blocker Engine (declarativeNetRequest + chrome.alarms temporary snooze)
+// ============================================================================
+
+async function syncSiteBlockerRules(): Promise<void> {
+  if (!chrome.declarativeNetRequest?.updateDynamicRules) return;
+
+  await withBlockerLock(async () => {
+    const now = Date.now();
+    let state = await readPersistedState();
+
+    // Prune expired snoozes from persisted state
+    const hadExpiredSnooze = Object.values(state.siteBlocker.snoozedUntil).some(
+      (expiry) => typeof expiry !== 'number' || expiry <= now
+    );
+
+    if (hadExpiredSnooze) {
+      state = await mutatePersistedState((latest) => {
+        const cleaned: Record<string, number> = {};
+        for (const [domain, expiry] of Object.entries(latest.siteBlocker.snoozedUntil)) {
+          if (typeof expiry === 'number' && expiry > now) {
+            cleaned[domain] = expiry;
+          }
+        }
+        return {
+          ...latest,
+          siteBlocker: {
+            ...latest.siteBlocker,
+            snoozedUntil: cleaned,
+          },
+        };
+      });
+    }
+
+    // Compute soonest remaining snooze from the freshest state after pruning
+    let soonestSnoozeExpiry: number | null = null;
+    for (const expiry of Object.values(state.siteBlocker.snoozedUntil)) {
+      if (typeof expiry === 'number' && expiry > now) {
+        if (soonestSnoozeExpiry === null || expiry < soonestSnoozeExpiry) {
+          soonestSnoozeExpiry = expiry;
+        }
+      }
+    }
+
+    // Reconcile snooze wakeup alarm
+    await chrome.alarms.clear(ALARM_BLOCKER_SNOOZE);
+    if (soonestSnoozeExpiry !== null) {
+      await chrome.alarms.create(ALARM_BLOCKER_SNOOZE, {
+        when: Math.max(Date.now() + 1000, soonestSnoozeExpiry),
+      });
+    }
+
+    const status = getSiteBlockerStatus(state, now);
+    const addRules = status.active ? buildDnrRulesForDomains(status.activeDomains) : [];
+
+    const existingRules = await chrome.declarativeNetRequest.getDynamicRules();
+    const removeRuleIds = existingRules
+      .map((rule) => rule.id)
+      .filter((id) => id >= SITE_BLOCKER_RULE_ID_BASE && id <= SITE_BLOCKER_RULE_ID_MAX);
+
+    await chrome.declarativeNetRequest.updateDynamicRules({
+      removeRuleIds,
+      addRules,
+    });
+  });
+}
+
+async function snoozeBlockedDomain(
+  rawDomain: string,
+  minutes = SNOOZE_DURATION_MINUTES
+): Promise<{ domain: string; until: number }> {
+  const domain = normalizeDomain(rawDomain);
+  if (!domain) {
+    throw new Error('Invalid domain name.');
+  }
+  const safeMinutes = Math.max(1, Math.min(60, Math.round(minutes)));
+  const until = Date.now() + safeMinutes * 60 * 1000;
+
+  await mutatePersistedState((latest) => ({
+    ...latest,
+    siteBlocker: {
+      ...latest.siteBlocker,
+      snoozedUntil: {
+        ...latest.siteBlocker.snoozedUntil,
+        [domain]: until,
+      },
+    },
+  }));
+
+  await syncSiteBlockerRules();
+  return { domain, until };
+}
+
+async function clearBlockedDomainSnooze(rawDomain: string): Promise<void> {
+  const domain = normalizeDomain(rawDomain);
+  if (!domain) return;
+
+  await mutatePersistedState((latest) => {
+    const nextSnoozes = { ...latest.siteBlocker.snoozedUntil };
+    delete nextSnoozes[domain];
+    return {
+      ...latest,
+      siteBlocker: {
+        ...latest.siteBlocker,
+        snoozedUntil: nextSnoozes,
+      },
+    };
+  });
+
+  await syncSiteBlockerRules();
+}
+
+// ============================================================================
+// Top-level synchronous MV3 event registrations (survives SW restart)
+// ============================================================================
+
+chrome.runtime.onInstalled.addListener(async (details) => {
+  try {
+    if (details.reason === 'install') {
+      await writePersistedState(DEFAULT_PERSISTED_STATE);
+    } else {
+      const merged = await readPersistedState();
+      await writePersistedState(merged);
+    }
+    await ensureAlarms();
+    await reconcilePomodoroAlarm();
+    await syncSiteBlockerRules();
+    await Promise.allSettled([refreshWeather(true), refreshBingWallpapers(false)]);
+  } catch (err) {
+    console.error('[SW] onInstalled error:', err);
+  }
+});
+
+chrome.runtime.onStartup.addListener(async () => {
+  try {
+    await ensureAlarms();
+    await reconcilePomodoroAlarm();
+    await syncSiteBlockerRules();
+    const state = await readPersistedState();
+    const wallpaperTask =
+      state.settings.wallpaperProvider === 'unsplash' && state.settings.unsplashAccessKey.trim()
+        ? refreshUnsplashWallpapers(false)
+        : refreshBingWallpapers(false);
+    await Promise.allSettled([refreshWeather(false), wallpaperTask]);
+  } catch (err) {
+    console.error('[SW] onStartup error:', err);
+  }
+});
+
+// Automatically keep Site Blocker DNR rules in sync whenever Focus Mode, Pomodoro, or Blocker config changes
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== 'local') return;
+  const change = changes[STORAGE_KEY];
+  if (!change?.newValue) return;
+
+  const prev = change.oldValue
+    ? mergeWithDefaults(change.oldValue as Partial<PersistedAppState>)
+    : null;
+  const next = mergeWithDefaults(change.newValue as Partial<PersistedAppState>);
+
+  const blockerChanged =
+    !prev ||
+    prev.settings.focusMode !== next.settings.focusMode ||
+    prev.pomodoro.status !== next.pomodoro.status ||
+    prev.pomodoro.phase !== next.pomodoro.phase ||
+    JSON.stringify(prev.siteBlocker) !== JSON.stringify(next.siteBlocker);
+
+  if (blockerChanged) {
+    void syncSiteBlockerRules();
+  }
+});
+
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  try {
+    if (alarm.name === ALARM_WEATHER) {
+      await refreshWeather(true);
+    } else if (alarm.name === ALARM_WALLPAPERS) {
+      const state = await readPersistedState();
+      if (
+        state.settings.wallpaperProvider === 'unsplash' &&
+        state.settings.unsplashAccessKey.trim()
+      ) {
+        await refreshUnsplashWallpapers(false);
+      } else {
+        await refreshBingWallpapers(false);
+      }
+    } else if (alarm.name === ALARM_POMODORO) {
+      await checkAndCompletePomodoro();
+    } else if (alarm.name === ALARM_BLOCKER_SNOOZE) {
+      await syncSiteBlockerRules();
+    }
+  } catch (err) {
+    console.warn('[SW] Alarm handler failed:', alarm.name, err);
+  }
+});
+
+chrome.runtime.onMessage.addListener(
+  (
+    message: RuntimeMessage | { target?: string },
+    _sender,
+    sendResponse: (res: RuntimeResponse) => void
+  ) => {
+    // Ignore messages routed to the offscreen audio document
+    if (!message || (message as { target?: string }).target === 'offscreen') {
+      return false;
+    }
+
+    (async () => {
+      try {
+        const msg = message as RuntimeMessage;
+        switch (msg.type) {
+          case 'REFRESH_WALLPAPERS': {
+            const state = await refreshBingWallpapers(Boolean(msg.force));
+            sendResponse({ ok: true, data: state.activeWallpaperId });
+            return;
+          }
+          case 'REFRESH_UNSPLASH': {
+            const state = await refreshUnsplashWallpapers(Boolean(msg.force));
+            sendResponse({ ok: true, data: state.activeWallpaperId });
+            return;
+          }
+          case 'NEXT_WALLPAPER': {
+            const next = await switchToNextWallpaper();
+            sendResponse({ ok: true, data: next });
+            return;
+          }
+          case 'REFRESH_WEATHER': {
+            const state = await refreshWeather(Boolean(msg.force));
+            sendResponse({ ok: true, data: state.weatherCache });
+            return;
+          }
+          case 'PREFETCH_WALLPAPER_BLOB': {
+            const state = await readPersistedState();
+            const item = state.wallpaperCatalog.find((w) => w.id === msg.wallpaperId);
+            if (!item) {
+              sendResponse({ ok: false, error: 'Wallpaper not found' });
+              return;
+            }
+            if (item.source === 'custom') {
+              sendResponse({ ok: true, data: item });
+              return;
+            }
+            const analyzed = await cacheAndAnalyzeWallpaper(item);
+            await mutatePersistedState((latest) => ({
+              ...latest,
+              wallpaperCatalog: latest.wallpaperCatalog.map((w) =>
+                w.id === analyzed.id ? analyzed : w
+              ),
+            }));
+            sendResponse({ ok: true, data: analyzed });
+            return;
+          }
+          case 'POMODORO_START': {
+            const data = await startPomodoro();
+            sendResponse({ ok: true, data });
+            return;
+          }
+          case 'POMODORO_PAUSE': {
+            const data = await pausePomodoro();
+            sendResponse({ ok: true, data });
+            return;
+          }
+          case 'POMODORO_RESET': {
+            const data = await resetPomodoro();
+            sendResponse({ ok: true, data });
+            return;
+          }
+          case 'POMODORO_SET_PHASE': {
+            const data = await setPomodoroPhase(msg.phase);
+            sendResponse({ ok: true, data });
+            return;
+          }
+          case 'POMODORO_UPDATE_CONFIG': {
+            const data = await updatePomodoroConfig(msg.config);
+            sendResponse({ ok: true, data });
+            return;
+          }
+          case 'POMODORO_TOGGLE_CENTER': {
+            const data = await togglePomodoroCenter(Boolean(msg.showInCenter));
+            sendResponse({ ok: true, data });
+            return;
+          }
+          case 'POMODORO_CHECK': {
+            const data = await checkAndCompletePomodoro();
+            sendResponse({ ok: true, data });
+            return;
+          }
+          case 'POMODORO_TEST_CHIME': {
+            await playPomodoroChime('workComplete');
+            sendResponse({ ok: true });
+            return;
+          }
+          case 'SOUND_GET_STATE': {
+            const data = await getReconciledSoundState();
+            sendResponse({ ok: true, data });
+            return;
+          }
+          case 'SOUND_UPDATE_MIXER': {
+            const data = await updateSoundMixer(msg.state);
+            sendResponse({ ok: true, data });
+            return;
+          }
+          case 'SOUND_STOP': {
+            const data = await stopSoundMixer();
+            sendResponse({ ok: true, data });
+            return;
+          }
+          case 'BLOCKER_SYNC': {
+            await syncSiteBlockerRules();
+            sendResponse({ ok: true });
+            return;
+          }
+          case 'BLOCKER_SNOOZE_DOMAIN': {
+            const data = await snoozeBlockedDomain(msg.domain, msg.minutes);
+            sendResponse({ ok: true, data });
+            return;
+          }
+          case 'BLOCKER_CLEAR_SNOOZE': {
+            await clearBlockedDomainSnooze(msg.domain);
+            sendResponse({ ok: true });
+            return;
+          }
+          case 'TAB_STASH_SAVE': {
+            const validated = mergeTabStashes([msg.collection])[0];
+            if (!validated) {
+              sendResponse({ ok: false, error: 'Invalid tab stash collection.' });
+              return;
+            }
+            const nextState = await mutatePersistedState((latest) => ({
+              ...latest,
+              tabStashes: [validated, ...latest.tabStashes],
+            }));
+            sendResponse({ ok: true, data: nextState.tabStashes as TabStashCollection[] });
+            return;
+          }
+          default:
+            sendResponse({ ok: false, error: 'Unknown message type' });
+        }
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
+
+    return true; // Keep message channel open for async response
+  }
+);
