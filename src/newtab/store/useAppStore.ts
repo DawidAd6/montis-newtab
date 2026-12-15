@@ -3,6 +3,11 @@ import { deleteAudioBlob, putAudioBlob } from '../../shared/audioDb';
 import { analyzeImageBitmap } from '../../shared/color';
 import { DEFAULT_PERSISTED_STATE } from '../../shared/defaults';
 import { createInitialPomodoroState } from '../../shared/pomodoro';
+import {
+  BUILT_IN_QUOTE_IDS,
+  getLocalQuoteDateKey,
+  pickDailyQuoteId,
+} from '../../shared/quotes';
 import { normalizeDomain } from '../../shared/siteBlocker';
 import {
   clampVolume,
@@ -29,6 +34,8 @@ import {
 } from '../../shared/tabStash';
 import type {
   CustomSoundItem,
+  MediaControlAction,
+  NowPlayingTrack,
   PersistedAppState,
   PomodoroConfig,
   PomodoroPhase,
@@ -37,7 +44,9 @@ import type {
   RuntimeMessage,
   RuntimeResponse,
   SoundMixerState,
+  SpotifyConnectionStatus,
   TabStashCollection,
+  UpdateInfo,
   UserSettings,
   WallpaperItem,
   WeatherLocation,
@@ -48,6 +57,10 @@ interface AppStoreState extends PersistedAppState {
   hydrated: boolean;
   isSwitchingWallpaper: boolean;
   isRefreshingWeather: boolean;
+  isCheckingUpdates: boolean;
+  isConnectingSpotify: boolean;
+  nowPlaying: NowPlayingTrack | null;
+  spotifyStatus: SpotifyConnectionStatus;
   soundMixer: SoundMixerState;
 
   hydrate: () => Promise<void>;
@@ -68,6 +81,18 @@ interface AppStoreState extends PersistedAppState {
   refreshWallpapers: (force?: boolean) => Promise<RuntimeResponse>;
   refreshUnsplash: (force?: boolean) => Promise<RuntimeResponse>;
   refreshWeather: (force?: boolean) => Promise<void>;
+  checkForUpdates: (force?: boolean) => Promise<RuntimeResponse<UpdateInfo | null>>;
+  dismissUpdate: (version: string) => Promise<void>;
+
+  // Media Notch (Hybrid Spotify PKCE + Browser Media)
+  refreshNowPlaying: () => Promise<NowPlayingTrack | null>;
+  controlMedia: (
+    action: MediaControlAction,
+    options?: { positionMs?: number; volumePercent?: number; tabId?: number }
+  ) => Promise<RuntimeResponse<NowPlayingTrack | null>>;
+  refreshSpotifyStatus: () => Promise<void>;
+  connectSpotify: (clientId: string) => Promise<RuntimeResponse<SpotifyConnectionStatus>>;
+  disconnectSpotify: () => Promise<void>;
 
   // Quotes
   addQuote: (text: string, author?: string) => Promise<boolean>;
@@ -171,6 +196,8 @@ function extractPersisted(state: AppStoreState): PersistedAppState {
     weatherCache: state.weatherCache,
     quotes: state.quotes,
     activeQuoteId: state.activeQuoteId,
+    lastDailyQuoteDate: state.lastDailyQuoteDate,
+    removedQuoteIds: state.removedQuoteIds,
     taskLists: state.taskLists,
     activeTaskListId: state.activeTaskListId,
     tasks: state.tasks,
@@ -181,6 +208,8 @@ function extractPersisted(state: AppStoreState): PersistedAppState {
     customSounds: state.customSounds,
     siteBlocker: state.siteBlocker,
     tabStashes: state.tabStashes,
+    updateInfo: state.updateInfo,
+    dismissedUpdateVersion: state.dismissedUpdateVersion,
   };
 }
 
@@ -241,6 +270,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
   hydrated: false,
   isSwitchingWallpaper: false,
   isRefreshingWeather: false,
+  isCheckingUpdates: false,
+  isConnectingSpotify: false,
+  nowPlaying: null,
+  spotifyStatus: { connected: false },
   soundMixer: createDefaultSoundMixerState(),
 
   hydrate: async () => {
@@ -254,6 +287,19 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     } catch (err) {
       console.error('[useAppStore] Failed to hydrate persisted state:', err);
     }
+
+    // Rotate to a fresh random quote once per local calendar day
+    const todayQuoteKey = getLocalQuoteDateKey();
+    if (persisted.quotes.length > 1 && persisted.lastDailyQuoteDate !== todayQuoteKey) {
+      const rotated: PersistedAppState = {
+        ...persisted,
+        activeQuoteId: pickDailyQuoteId(persisted.quotes, persisted.activeQuoteId),
+        lastDailyQuoteDate: todayQuoteKey,
+      };
+      persisted = rotated;
+      void writePersistedState(rotated).catch(() => {});
+    }
+
     set({ ...persisted, soundMixer: sessionSound, hydrated: true });
     syncVisualTokens(persisted);
 
@@ -295,6 +341,14 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     } else {
       void sendSwMessage({ type: 'REFRESH_WALLPAPERS', force: false });
     }
+    if (persisted.settings.checkForUpdates) {
+      void sendSwMessage({ type: 'CHECK_FOR_UPDATES', force: false });
+    }
+    void sendSwMessage<SpotifyConnectionStatus>({ type: 'SPOTIFY_GET_STATUS' }).then((res) => {
+      if (res.ok && res.data) {
+        set({ spotifyStatus: res.data });
+      }
+    });
   },
 
   applyExternalState: (next) => {
@@ -545,6 +599,140 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     }
   },
 
+  checkForUpdates: async (force = true) => {
+    set({ isCheckingUpdates: true });
+    try {
+      return await sendSwMessage<UpdateInfo | null>({ type: 'CHECK_FOR_UPDATES', force });
+    } finally {
+      set({ isCheckingUpdates: false });
+    }
+  },
+
+  dismissUpdate: async (version) => {
+    const clean = version.trim();
+    if (!clean) return;
+    const current = extractPersisted(get());
+    const next: PersistedAppState = {
+      ...current,
+      dismissedUpdateVersion: clean,
+    };
+    await commitPersisted(current, next);
+  },
+
+  // --------------------------------------------------------------------------
+  // Media Notch (Hybrid Spotify PKCE + Browser Media)
+  // --------------------------------------------------------------------------
+  refreshNowPlaying: async () => {
+    if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+      set({ nowPlaying: null });
+      return null;
+    }
+
+    const res = await sendSwMessage<NowPlayingTrack | null>({ type: 'MEDIA_GET_NOW_PLAYING' });
+    if (res.ok) {
+      const track = res.data ?? null;
+      set({ nowPlaying: track });
+      return track;
+    }
+    return get().nowPlaying;
+  },
+
+  controlMedia: async (action, options) => {
+    const prev = get().nowPlaying;
+
+    // Instant optimistic UI update so Play/Pause, Seek, and Volume respond in 0ms
+    if (prev) {
+      if (action === 'toggle') {
+        const elapsed = prev.isPlaying ? Math.max(0, Date.now() - prev.updatedAt) : 0;
+        const frozenProgress =
+          typeof prev.progressMs === 'number'
+            ? typeof prev.durationMs === 'number'
+              ? Math.min(prev.durationMs, prev.progressMs + elapsed)
+              : prev.progressMs + elapsed
+            : undefined;
+        set({
+          nowPlaying: {
+            ...prev,
+            isPlaying: !prev.isPlaying,
+            progressMs: frozenProgress,
+            updatedAt: Date.now(),
+          },
+        });
+      } else if (action === 'seek' && typeof options?.positionMs === 'number') {
+        set({
+          nowPlaying: {
+            ...prev,
+            progressMs: Math.max(0, Math.round(options.positionMs)),
+            updatedAt: Date.now(),
+          },
+        });
+      } else if (action === 'volume' && typeof options?.volumePercent === 'number') {
+        set({
+          nowPlaying: {
+            ...prev,
+            volumePercent: Math.max(0, Math.min(100, Math.round(options.volumePercent))),
+          },
+        });
+      }
+    }
+
+    // In local Vite preview mode (outside Chrome extension runtime), keep optimistic state
+    if (typeof chrome === 'undefined' || !chrome.runtime?.sendMessage) {
+      return { ok: true, data: get().nowPlaying };
+    }
+
+    const res = await sendSwMessage<NowPlayingTrack | null>({
+      type: 'MEDIA_CONTROL',
+      action,
+      positionMs: options?.positionMs,
+      volumePercent: options?.volumePercent,
+      tabId: options?.tabId,
+    });
+    if (res.ok && res.data !== undefined) {
+      set({ nowPlaying: res.data });
+    } else if (!res.ok && prev) {
+      // Roll back optimistic change if Spotify/tab rejected the command
+      set({ nowPlaying: prev });
+    }
+    return res;
+  },
+
+  refreshSpotifyStatus: async () => {
+    const res = await sendSwMessage<SpotifyConnectionStatus>({ type: 'SPOTIFY_GET_STATUS' });
+    if (res.ok && res.data) {
+      set({ spotifyStatus: res.data });
+    }
+  },
+
+  connectSpotify: async (clientId) => {
+    set({ isConnectingSpotify: true });
+    try {
+      const cleanId = clientId.trim();
+      if (cleanId !== get().settings.spotifyClientId) {
+        await get().updateSettings({ spotifyClientId: cleanId });
+      }
+      const res = await sendSwMessage<SpotifyConnectionStatus>({
+        type: 'SPOTIFY_CONNECT',
+        clientId: cleanId,
+      });
+      if (res.ok && res.data) {
+        set({ spotifyStatus: res.data });
+        void get().refreshNowPlaying();
+      }
+      return res;
+    } finally {
+      set({ isConnectingSpotify: false });
+    }
+  },
+
+  disconnectSpotify: async () => {
+    const res = await sendSwMessage<SpotifyConnectionStatus>({ type: 'SPOTIFY_DISCONNECT' });
+    if (res.ok) {
+      set({ spotifyStatus: { connected: false }, nowPlaying: null });
+      void get().refreshNowPlaying();
+    }
+  },
+
   // --------------------------------------------------------------------------
   // Quotes
   // --------------------------------------------------------------------------
@@ -559,6 +747,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       ...current,
       quotes: [{ id, text: cleanText, author: cleanAuthor, isCustom: true }, ...current.quotes],
       activeQuoteId: id,
+      lastDailyQuoteDate: getLocalQuoteDateKey(),
     };
     return commitPersisted(current, next);
   },
@@ -567,11 +756,16 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     const current = extractPersisted(get());
     if (current.quotes.length <= 1) return;
     const remaining = current.quotes.filter((q) => q.id !== id);
+    const nextRemoved =
+      BUILT_IN_QUOTE_IDS.has(id) && !current.removedQuoteIds.includes(id)
+        ? [...current.removedQuoteIds, id]
+        : current.removedQuoteIds;
     const next: PersistedAppState = {
       ...current,
       quotes: remaining,
       activeQuoteId:
         current.activeQuoteId === id ? remaining[0].id : current.activeQuoteId,
+      removedQuoteIds: nextRemoved,
     };
     await commitPersisted(current, next);
   },
@@ -582,6 +776,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     const next: PersistedAppState = {
       ...current,
       activeQuoteId: id,
+      lastDailyQuoteDate: getLocalQuoteDateKey(),
     };
     await commitPersisted(current, next);
   },
@@ -589,11 +784,11 @@ export const useAppStore = create<AppStoreState>((set, get) => {
   nextQuote: async () => {
     const current = extractPersisted(get());
     if (current.quotes.length <= 1) return;
-    const idx = current.quotes.findIndex((q) => q.id === current.activeQuoteId);
-    const nextItem = current.quotes[(idx + 1) % current.quotes.length];
+    const nextId = pickDailyQuoteId(current.quotes, current.activeQuoteId);
     const next: PersistedAppState = {
       ...current,
-      activeQuoteId: nextItem.id,
+      activeQuoteId: nextId,
+      lastDailyQuoteDate: getLocalQuoteDateKey(),
     };
     await commitPersisted(current, next);
   },

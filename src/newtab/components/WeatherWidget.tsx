@@ -199,6 +199,7 @@ export function WeatherWidget({ isOpen, onToggle, onClose }: WeatherWidgetProps)
       <button
         ref={triggerRef}
         type="button"
+        data-weather-trigger="true"
         onClick={onToggle}
         aria-expanded={isOpen}
         title="Weather & Air Quality"

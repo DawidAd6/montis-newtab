@@ -4,11 +4,17 @@
 @import "./glass.css";
 
 @layer base {
+  html,
   body {
-    font-family: var(--font-sans);
+    overscroll-behavior: none;
+  }
+
+  body {
     color: var(--text-primary);
     user-select: none;
     background: transparent;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
 
   button,
@@ -30,6 +36,20 @@
   }
 }
 
+/* Unlayered with higher specificity so Chrome's built-in chrome-extension:// body font stylesheet cannot override selected typography */
+html,
+body,
+:root[data-font] body {
+  font-family: var(--font-sans);
+}
+
+:root[data-font] button,
+:root[data-font] input,
+:root[data-font] select,
+:root[data-font] textarea {
+  font-family: inherit;
+}
+
 /* Adaptive wallpaper protective scrim (preserves crisp white typography on bright skies) */
 .wallpaper-scrim {
   background:
@@ -48,9 +68,9 @@
     );
 }
 
-/* Hero clock & greeting matching screenshot proportions */
+/* Hero clock & greeting matching screenshot proportions (scales smoothly on narrow/short windows) */
 .hero-clock {
-  font-size: clamp(5.5rem, 11.2vw, 10.5rem);
+  font-size: clamp(3.25rem, 11.2vw, 10.5rem);
   font-weight: 500;
   line-height: 0.96;
   letter-spacing: -0.03em;
@@ -59,11 +79,20 @@
 }
 
 .hero-greeting {
-  font-size: clamp(1.75rem, 3.4vw, 3.375rem);
+  font-size: clamp(1.25rem, 3.4vw, 3.375rem);
   font-weight: 500;
   line-height: 1.18;
   letter-spacing: -0.015em;
   text-shadow: var(--text-shadow-hero);
+}
+
+@media (max-height: 620px) {
+  .hero-clock {
+    font-size: clamp(3rem, min(11.2vw, 16vh), 8rem);
+  }
+  .hero-greeting {
+    font-size: clamp(1.15rem, min(3.4vw, 5vh), 2.5rem);
+  }
 }
 
 /* Subtle glass scrollbars inside Settings / popovers */

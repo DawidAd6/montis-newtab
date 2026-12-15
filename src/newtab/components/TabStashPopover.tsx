@@ -297,12 +297,12 @@ export function TabStashPopover({ isOpen, onClose }: TabStashPopoverProps) {
               role="switch"
               aria-checked={skipPinned}
               onClick={() => void updateSettings({ stashSkipPinned: !skipPinned })}
-              className={`relative h-4 w-7 shrink-0 cursor-pointer rounded-full transition-colors ${
+              className={`relative flex h-4 w-7 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
                 skipPinned ? 'bg-[var(--pm-accent)]' : 'bg-white/18'
               }`}
             >
               <span
-                className={`block h-3 w-3 translate-y-[2px] rounded-full bg-white shadow-sm transition-transform ${
+                className={`block h-3 w-3 rounded-full bg-white shadow-sm transition-transform ${
                   skipPinned ? 'translate-x-[14px]' : 'translate-x-[2px]'
                 }`}
               />

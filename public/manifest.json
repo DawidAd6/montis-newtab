@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Montis",
   "short_name": "Montis",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "Private, local-first New Tab dashboard in Liquid Glass — scenic wallpapers, weather, tasks, notes, Pomodoro, focus sounds, site blocker & tab stash.",
   "offline_enabled": true,
   "action": {
@@ -33,7 +33,9 @@
     "offscreen",
     "declarativeNetRequest",
     "tabs",
-    "tabGroups"
+    "tabGroups",
+    "identity",
+    "scripting"
   ],
   "host_permissions": [
     "<all_urls>",
@@ -42,7 +44,10 @@
     "https://geocoding-api.open-meteo.com/*",
     "https://air-quality-api.open-meteo.com/*",
     "https://api.unsplash.com/*",
-    "https://images.unsplash.com/*"
+    "https://images.unsplash.com/*",
+    "https://api.github.com/*",
+    "https://accounts.spotify.com/*",
+    "https://api.spotify.com/*"
   ],
   "web_accessible_resources": [
     {

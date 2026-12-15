@@ -219,14 +219,14 @@ export function PomodoroPopover({ isOpen, onClose }: PomodoroPopoverProps) {
             role="switch"
             aria-checked={pomodoro.showInCenter}
             onClick={() => void pomodoroToggleCenter(!pomodoro.showInCenter)}
-            className={`relative h-5 w-9 shrink-0 cursor-pointer rounded-full transition-colors ${
+            className={`relative flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
               pomodoro.showInCenter
                 ? 'bg-[var(--pm-accent)] shadow-[inset_0_1px_0_rgba(255,255,255,0.3)]'
                 : 'bg-white/18'
             }`}
           >
             <span
-              className={`block h-4 w-4 translate-y-[2px] rounded-full bg-white shadow-sm transition-transform ${
+              className={`block h-4 w-4 rounded-full bg-white shadow-sm transition-transform ${
                 pomodoro.showInCenter ? 'translate-x-[18px]' : 'translate-x-[2px]'
               }`}
             />
@@ -336,14 +336,14 @@ export function PomodoroPopover({ isOpen, onClose }: PomodoroPopoverProps) {
                   onClick={() =>
                     void pomodoroUpdateConfig({ chimeEnabled: !pomodoro.config.chimeEnabled })
                   }
-                  className={`relative h-5 w-9 shrink-0 cursor-pointer rounded-full transition-colors ${
+                  className={`relative flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
                     pomodoro.config.chimeEnabled
                       ? 'bg-[var(--pm-accent)] shadow-[inset_0_1px_0_rgba(255,255,255,0.3)]'
                       : 'bg-white/18'
                   }`}
                 >
                   <span
-                    className={`block h-4 w-4 translate-y-[2px] rounded-full bg-white shadow-sm transition-transform ${
+                    className={`block h-4 w-4 rounded-full bg-white shadow-sm transition-transform ${
                       pomodoro.config.chimeEnabled ? 'translate-x-[18px]' : 'translate-x-[2px]'
                     }`}
                   />

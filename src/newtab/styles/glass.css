@@ -246,6 +246,126 @@
   .glass-slider::-webkit-slider-thumb:hover {
     transform: scale(1.12);
   }
+
+  /* Floating Dynamic Island Liquid Glass media capsule (GPU-composited, zero layout thrash) */
+  .media-notch-shell {
+    position: relative;
+    isolation: isolate;
+    background: var(--glass-panel-bg);
+    backdrop-filter: blur(14px) saturate(200%) brightness(1.06);
+    box-shadow:
+      0 14px 36px -8px rgba(0, 0, 0, 0.34),
+      0 2px 10px rgba(0, 0, 0, 0.16),
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.30);
+    transform-origin: top center;
+    will-change: transform, opacity;
+  }
+
+  .media-notch-shell::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: var(--glass-border-grad);
+    -webkit-mask:
+      linear-gradient(#fff 0 0) content-box,
+      linear-gradient(#fff 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(#fff 0 0) content-box,
+      linear-gradient(#fff 0 0);
+    mask-composite: exclude;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .media-notch-shell--compact {
+    border-radius: 14px;
+    animation: media-island-compact 220ms var(--ease-glass) both;
+  }
+
+  .media-notch-shell--expanded {
+    border-radius: 20px;
+    animation: media-island-expand 220ms var(--ease-glass) both;
+  }
+
+  .media-notch-shell--closing {
+    border-radius: 20px;
+    animation: media-island-collapse 280ms cubic-bezier(0.32, 0.72, 0, 1) forwards;
+  }
+}
+
+@keyframes media-island-expand {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.92, 0.84);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1, 1);
+  }
+}
+
+@keyframes media-island-collapse {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1, 1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.88, 0.76);
+  }
+}
+
+@keyframes media-island-compact {
+  from {
+    opacity: 0;
+    transform: translateY(-2px) scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes notch-eq-bounce {
+  0%,
+  100% {
+    transform: scaleY(0.32);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.notch-eq-bar {
+  transform-origin: bottom center;
+  animation: notch-eq-bounce 0.9s ease-in-out infinite;
+}
+
+.notch-eq-bar--2 {
+  animation-duration: 0.72s;
+  animation-delay: 0.18s;
+}
+
+.notch-eq-bar--3 {
+  animation-duration: 1.05s;
+  animation-delay: 0.36s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .notch-eq-bar,
+  .media-notch-shell--compact,
+  .media-notch-shell--expanded,
+  .media-notch-shell--closing {
+    animation: none;
+  }
+}
+
+:root[data-reduced-transparency='true'] .media-notch-shell {
+  background: rgba(16, 20, 28, 0.92);
+  backdrop-filter: blur(8px);
 }
 
 /* Reduced Transparency / Performance Mode: disables SVG refraction & heavy multi-layer blur */

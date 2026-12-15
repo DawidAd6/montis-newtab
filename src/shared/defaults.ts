@@ -1,16 +1,18 @@
 import { computeAdaptiveAlphas } from './color';
 import { createInitialPomodoroState } from './pomodoro';
+import { DEFAULT_QUOTES } from './quotes';
 import { DEFAULT_SITE_BLOCKER_STATE } from './siteBlocker';
 import type {
   FontChoice,
   NoteItem,
   PersistedAppState,
   QuickLink,
-  QuoteItem,
   TaskList,
   UserSettings,
   WallpaperItem,
 } from './types';
+
+export { DEFAULT_QUOTES };
 
 export interface FontOptionMeta {
   id: FontChoice;
@@ -118,31 +120,6 @@ export const FALLBACK_WALLPAPERS: WallpaperItem[] = [
   },
 ];
 
-export const DEFAULT_QUOTES: QuoteItem[] = [
-  {
-    id: 'quote-simplicity',
-    text: 'Simplicity is the ultimate sophistication.',
-    author: 'Leonardo da Vinci',
-  },
-  {
-    id: 'quote-focus',
-    text: 'Where attention goes, energy flows.',
-  },
-  {
-    id: 'quote-calm',
-    text: 'Quiet the mind, and the work becomes effortless.',
-  },
-  {
-    id: 'quote-small-steps',
-    text: 'Small consistent steps build extraordinary outcomes.',
-  },
-  {
-    id: 'quote-craft',
-    text: 'Less, but better.',
-    author: 'Dieter Rams',
-  },
-];
-
 export const DEFAULT_TASK_LISTS: TaskList[] = [
   { id: 'list-today', name: 'Today' },
   { id: 'list-inbox', name: 'Inbox' },
@@ -187,6 +164,10 @@ export const DEFAULT_SETTINGS: UserSettings = {
   showBlockerWidget: true,
   showTabStashWidget: true,
   stashSkipPinned: true,
+  showMediaNotch: true,
+  mediaBrowserTabsEnabled: true,
+  spotifyClientId: '',
+  checkForUpdates: true,
 };
 
 export const DEFAULT_LINKS: QuickLink[] = [
@@ -209,6 +190,8 @@ export const DEFAULT_PERSISTED_STATE: PersistedAppState = {
   weatherCache: null,
   quotes: DEFAULT_QUOTES,
   activeQuoteId: DEFAULT_QUOTES[0].id,
+  lastDailyQuoteDate: null,
+  removedQuoteIds: [],
   taskLists: DEFAULT_TASK_LISTS,
   activeTaskListId: DEFAULT_TASK_LISTS[0].id,
   tasks: [],
@@ -219,4 +202,6 @@ export const DEFAULT_PERSISTED_STATE: PersistedAppState = {
   customSounds: [],
   siteBlocker: DEFAULT_SITE_BLOCKER_STATE,
   tabStashes: [],
+  updateInfo: null,
+  dismissedUpdateVersion: null,
 };

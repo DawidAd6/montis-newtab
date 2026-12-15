@@ -4,6 +4,7 @@ import { ClockGreeting } from './components/ClockGreeting';
 import { FocusSoundsPopover } from './components/FocusSoundsPopover';
 import { LinksBar } from './components/LinksBar';
 import { LiquidGlassProvider } from './components/LiquidGlassRegistry';
+import { MediaNotch } from './components/MediaNotch';
 import { NotesPopover } from './components/NotesPopover';
 import { PomodoroPopover } from './components/PomodoroPopover';
 import { SettingsPanel } from './components/SettingsPanel';
@@ -14,9 +15,10 @@ import { WallpaperLayer } from './components/WallpaperLayer';
 import { WeatherWidget } from './components/WeatherWidget';
 import { useAppStore } from './store/useAppStore';
 
-type ActivePopover = 'none' | 'links' | 'weather' | BottomBarPopoverTarget;
+type ActivePopover = 'none' | 'links' | 'weather' | 'media' | BottomBarPopoverTarget;
 
 export function App() {
+  const hydrated = useAppStore((s) => s.hydrated);
   const hydrate = useAppStore((s) => s.hydrate);
   const showLinksBar = useAppStore((s) => s.settings.showLinksBar);
   const showWeather = useAppStore((s) => s.settings.showWeather);
@@ -52,14 +54,30 @@ export function App() {
     void updateSettings({ focusMode: !focusMode });
   };
 
+  // Hold rendering until persisted state hydrates (~5-15ms) so Frame-0 #boot-lqip stays seamless
+  // and default starter links/city/greeting/wallpaper never flash on F5 or new tab open.
+  if (!hydrated) {
+    return null;
+  }
+
   return (
     <LiquidGlassProvider reducedTransparency={reducedTransparency}>
       <WallpaperLayer />
 
+      {/* Top-center floating Liquid Glass Now Playing capsule (independent fixed layer) */}
+      <MediaNotch
+        isOpen={activePopover === 'media'}
+        onOpen={() => setActivePopover('media')}
+        onToggle={() => togglePopover('media')}
+        onClose={() => setActivePopover('none')}
+      />
+
       {/* Independent Hero Clock / Pomodoro + Top Task Layer: fixed & pointer-events-none so nothing shifts it */}
       <main
         className={`pointer-events-none fixed inset-0 z-10 grid place-items-center transition-opacity duration-200 ${
-          activePopover !== 'none' ? 'opacity-[0.22] xl:opacity-100' : 'opacity-100'
+          activePopover !== 'none' && activePopover !== 'media'
+            ? 'opacity-[0.22] xl:opacity-100'
+            : 'opacity-100'
         }`}
       >
         <ClockGreeting />

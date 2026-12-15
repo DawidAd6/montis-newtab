@@ -57,16 +57,53 @@ jobs:
           (cd dist && zip -r "../montis-${VERSION}.zip" .)
           sha256sum "montis-${VERSION}.zip" > "montis-${VERSION}.zip.sha256"
 
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const ver = process.env.VERSION.replace(/^v/i, "");
+            if (!fs.existsSync("CHANGELOG.md")) process.exit(0);
+            const lines = fs.readFileSync("CHANGELOG.md", "utf8").split(/\r?\n/);
+            const headerPrefix = `## [${ver}]`;
+            const startIdx = lines.findIndex((l) => l.startsWith(headerPrefix));
+            if (startIdx < 0) process.exit(0);
+            const body = [];
+            for (let i = startIdx + 1; i < lines.length; i++) {
+              if (lines[i].startsWith("## [")) break;
+              body.push(lines[i]);
+            }
+            const notes = body.join("\n").replace(/\n---\s*$/, "").trim();
+            if (notes) fs.writeFileSync("release-notes.md", notes + "\n");
+          '
+          if [ -s release-notes.md ]; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.meta.outputs.version }}
+          HAS_NOTES: ${{ steps.notes.outputs.has_notes }}
         run: |
           if gh release view "${VERSION}" >/dev/null 2>&1; then
             gh release upload "${VERSION}" \
               "montis-${VERSION}.zip" \
               "montis-${VERSION}.zip.sha256" \
               --clobber
+            if [ "${HAS_NOTES}" = "true" ]; then
+              gh release edit "${VERSION}" --notes-file release-notes.md
+            fi
+          elif [ "${HAS_NOTES}" = "true" ]; then
+            gh release create "${VERSION}" \
+              "montis-${VERSION}.zip" \
+              "montis-${VERSION}.zip.sha256" \
+              --title "Montis ${VERSION}" \
+              --notes-file release-notes.md
           else
             gh release create "${VERSION}" \
               "montis-${VERSION}.zip" \

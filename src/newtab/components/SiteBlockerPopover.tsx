@@ -134,14 +134,14 @@ export function SiteBlockerPopover({ isOpen, onClose }: SiteBlockerPopoverProps)
               role="switch"
               aria-checked={siteBlocker.alwaysOn}
               onClick={() => void blockerSetAlwaysOn(!siteBlocker.alwaysOn)}
-              className={`relative h-5 w-9 shrink-0 cursor-pointer rounded-full transition-colors ${
+              className={`relative flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
                 siteBlocker.alwaysOn
                   ? 'bg-[var(--pm-accent)] shadow-[inset_0_1px_0_rgba(255,255,255,0.3)]'
                   : 'bg-white/18'
               }`}
             >
               <span
-                className={`block h-4 w-4 translate-y-[2px] rounded-full bg-white shadow-sm transition-transform ${
+                className={`block h-4 w-4 rounded-full bg-white shadow-sm transition-transform ${
                   siteBlocker.alwaysOn ? 'translate-x-[18px]' : 'translate-x-[2px]'
                 }`}
               />
@@ -162,14 +162,14 @@ export function SiteBlockerPopover({ isOpen, onClose }: SiteBlockerPopoverProps)
               role="switch"
               aria-checked={siteBlocker.autoBlockOnFocus}
               onClick={() => void blockerSetAutoFocus(!siteBlocker.autoBlockOnFocus)}
-              className={`relative h-5 w-9 shrink-0 cursor-pointer rounded-full transition-colors ${
+              className={`relative flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
                 siteBlocker.autoBlockOnFocus
                   ? 'bg-[var(--pm-accent)] shadow-[inset_0_1px_0_rgba(255,255,255,0.3)]'
                   : 'bg-white/18'
               }`}
             >
               <span
-                className={`block h-4 w-4 translate-y-[2px] rounded-full bg-white shadow-sm transition-transform ${
+                className={`block h-4 w-4 rounded-full bg-white shadow-sm transition-transform ${
                   siteBlocker.autoBlockOnFocus ? 'translate-x-[18px]' : 'translate-x-[2px]'
                 }`}
               />
@@ -302,12 +302,12 @@ export function SiteBlockerPopover({ isOpen, onClose }: SiteBlockerPopoverProps)
                         aria-checked={item.enabled}
                         aria-label={`Toggle blocking for ${item.domain}`}
                         onClick={() => void blockerToggleDomain(item.id)}
-                        className={`relative h-4 w-7 cursor-pointer rounded-full transition-colors ${
+                        className={`relative flex h-4 w-7 cursor-pointer items-center rounded-full transition-colors ${
                           item.enabled ? 'bg-[var(--pm-accent)]' : 'bg-white/18'
                         }`}
                       >
                         <span
-                          className={`block h-3 w-3 translate-y-[2px] rounded-full bg-white shadow-sm transition-transform ${
+                          className={`block h-3 w-3 rounded-full bg-white shadow-sm transition-transform ${
                             item.enabled ? 'translate-x-[14px]' : 'translate-x-[2px]'
                           }`}
                         />

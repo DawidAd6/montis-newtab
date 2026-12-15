@@ -1,3 +1,4 @@
+import { sanitizeGitHubReleaseUrl } from './api/updates';
 import { computeAdaptiveAlphas } from './color';
 import {
   DEFAULT_LINKS,
@@ -32,6 +33,7 @@ import type {
   TabStashCollection,
   TaskItem,
   TaskList,
+  UpdateInfo,
   UserSettings,
   WallpaperItem,
 } from './types';
@@ -115,6 +117,8 @@ export function mergeWithDefaults(partial: Partial<PersistedAppState> | undefine
     wallpaperProvider,
     unsplashAccessKey:
       typeof rawSettings?.unsplashAccessKey === 'string' ? rawSettings.unsplashAccessKey : '',
+    spotifyClientId:
+      typeof rawSettings?.spotifyClientId === 'string' ? rawSettings.spotifyClientId : '',
     unsplashQuery:
       typeof rawSettings?.unsplashQuery === 'string'
         ? rawSettings.unsplashQuery
@@ -181,18 +185,40 @@ export function mergeWithDefaults(partial: Partial<PersistedAppState> | undefine
       ? partial.lastWallpaperSyncAt
       : 0;
 
-  const quotes: QuoteItem[] =
+  const removedQuoteIds: string[] = Array.isArray(partial?.removedQuoteIds)
+    ? partial.removedQuoteIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+    : [];
+  const removedQuoteSet = new Set(removedQuoteIds);
+
+  const storedQuotes: QuoteItem[] =
     Array.isArray(partial?.quotes) && partial.quotes.length > 0
       ? partial.quotes.filter(
           (q): q is QuoteItem =>
             Boolean(q && typeof q.id === 'string' && typeof q.text === 'string' && q.text.trim())
         )
-      : DEFAULT_QUOTES;
-  const safeQuotes = quotes.length > 0 ? quotes : DEFAULT_QUOTES;
+      : [];
+
+  // Preserve user's existing/custom quotes and merge in newly added built-in quotes (unless explicitly deleted)
+  const existingQuoteIds = new Set(storedQuotes.map((q) => q.id));
+  const mergedQuotes: QuoteItem[] =
+    storedQuotes.length > 0
+      ? [
+          ...storedQuotes,
+          ...DEFAULT_QUOTES.filter(
+            (q) => !existingQuoteIds.has(q.id) && !removedQuoteSet.has(q.id)
+          ),
+        ]
+      : DEFAULT_QUOTES.filter((q) => !removedQuoteSet.has(q.id));
+
+  const safeQuotes = mergedQuotes.length > 0 ? mergedQuotes : DEFAULT_QUOTES;
   const activeQuoteId =
     partial?.activeQuoteId && safeQuotes.some((q) => q.id === partial.activeQuoteId)
       ? partial.activeQuoteId
       : safeQuotes[0].id;
+  const lastDailyQuoteDate =
+    typeof partial?.lastDailyQuoteDate === 'string' && partial.lastDailyQuoteDate.trim()
+      ? partial.lastDailyQuoteDate.trim()
+      : null;
 
   const rawLists = Array.isArray(partial?.taskLists)
     ? partial.taskLists.filter(
@@ -273,6 +299,8 @@ export function mergeWithDefaults(partial: Partial<PersistedAppState> | undefine
     weatherCache: partial?.weatherCache ?? null,
     quotes: safeQuotes,
     activeQuoteId,
+    lastDailyQuoteDate,
+    removedQuoteIds,
     taskLists,
     activeTaskListId,
     tasks,
@@ -283,6 +311,34 @@ export function mergeWithDefaults(partial: Partial<PersistedAppState> | undefine
     customSounds,
     siteBlocker: mergeSiteBlockerState(partial?.siteBlocker),
     tabStashes: mergeTabStashes(partial?.tabStashes),
+    updateInfo: mergeUpdateInfo(partial?.updateInfo),
+    dismissedUpdateVersion:
+      typeof partial?.dismissedUpdateVersion === 'string' &&
+      partial.dismissedUpdateVersion.trim()
+        ? partial.dismissedUpdateVersion.trim()
+        : null,
+  };
+}
+
+function mergeUpdateInfo(raw: Partial<UpdateInfo> | null | undefined): UpdateInfo | null {
+  if (!raw || typeof raw !== 'object') return null;
+  if (
+    typeof raw.latestVersion !== 'string' ||
+    !raw.latestVersion.trim() ||
+    typeof raw.tagName !== 'string' ||
+    !raw.tagName.trim() ||
+    typeof raw.checkedAt !== 'number' ||
+    !Number.isFinite(raw.checkedAt)
+  ) {
+    return null;
+  }
+  return {
+    latestVersion: raw.latestVersion.trim(),
+    tagName: raw.tagName.trim(),
+    releaseUrl: sanitizeGitHubReleaseUrl(raw.releaseUrl),
+    downloadUrl: sanitizeGitHubReleaseUrl(raw.downloadUrl),
+    publishedAt: typeof raw.publishedAt === 'string' ? raw.publishedAt : undefined,
+    checkedAt: raw.checkedAt,
   };
 }
 
@@ -382,7 +438,7 @@ export interface ExportPayload {
   schema: 'montis-backup';
   version: 3;
   exportedAt: string;
-  settings: Omit<UserSettings, 'unsplashAccessKey'>;
+  settings: Omit<UserSettings, 'unsplashAccessKey' | 'spotifyClientId'>;
   links: QuickLink[];
   quotes?: QuoteItem[];
   taskLists?: TaskList[];
@@ -395,8 +451,12 @@ export interface ExportPayload {
 }
 
 export function createExportPayload(state: PersistedAppState): ExportPayload {
-  // Never leak private API keys in exported JSON backups
-  const { unsplashAccessKey: _omitted, ...safeSettings } = state.settings;
+  // Never leak private API keys or OAuth client IDs in exported JSON backups
+  const {
+    unsplashAccessKey: _omittedUnsplash,
+    spotifyClientId: _omittedSpotify,
+    ...safeSettings
+  } = state.settings;
   const { snoozedUntil: _ephemeralSnoozes, ...safeBlocker } = state.siteBlocker;
   return {
     schema: 'montis-backup',
@@ -430,7 +490,8 @@ export interface ParsedImportData {
 
 export function parseImportPayload(
   rawJson: string,
-  preserveUnsplashAccessKey = ''
+  preserveUnsplashAccessKey = '',
+  preserveSpotifyClientId = ''
 ): ParsedImportData {
   const parsed = JSON.parse(rawJson) as Partial<ExportPayload> & {
     version?: number;
@@ -465,6 +526,7 @@ export function parseImportPayload(
       ...DEFAULT_SETTINGS,
       ...(parsed.settings ?? {}),
       unsplashAccessKey: preserveUnsplashAccessKey,
+      spotifyClientId: preserveSpotifyClientId,
     },
     links: sanitizedLinks,
     quotes: parsed.quotes,

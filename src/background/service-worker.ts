@@ -1,6 +1,16 @@
 import { cacheAndAnalyzeWallpaper, fetchBingCatalog } from '../shared/api/bing';
+import { controlBrowserMedia, detectBrowserNowPlaying } from '../shared/api/browserMedia';
+import {
+  connectSpotifyWithPkce,
+  controlSpotifyPlayback,
+  disconnectSpotify,
+  fetchSpotifyNowPlaying,
+  getSpotifyConnectionStatus,
+} from '../shared/api/spotify';
+import { fetchLatestGitHubRelease } from '../shared/api/updates';
 import { fetchUnsplashCatalog } from '../shared/api/unsplash';
 import { fetchOpenMeteoWeather } from '../shared/api/weather';
+import { extractArtworkAccentColor } from '../shared/color';
 import { DEFAULT_PERSISTED_STATE, FALLBACK_WALLPAPERS } from '../shared/defaults';
 import {
   clampPomodoroConfig,
@@ -29,6 +39,8 @@ import {
 } from '../shared/storage';
 import { mergeTabStashes } from '../shared/tabStash';
 import type {
+  MediaControlAction,
+  NowPlayingTrack,
   OffscreenMessage,
   PersistedAppState,
   PomodoroConfig,
@@ -38,17 +50,20 @@ import type {
   RuntimeResponse,
   SoundMixerState,
   TabStashCollection,
+  UpdateInfo,
   WallpaperItem,
 } from '../shared/types';
 import { deleteWallpaperBlob, pruneWallpaperBlobs } from '../shared/wallpaperDb';
 
 const ALARM_WEATHER = 'montis-refresh-weather';
 const ALARM_WALLPAPERS = 'montis-refresh-wallpapers';
+const ALARM_UPDATES = 'montis-check-updates';
 const ALARM_POMODORO = 'montis-pomodoro-end';
 const ALARM_BLOCKER_SNOOZE = 'montis-blocker-snooze';
 const OFFSCREEN_DOCUMENT_PATH = 'offscreen.html';
 const WEATHER_TTL_MS = 15 * 60 * 1000;
 const WALLPAPER_REFRESH_COOLDOWN_MS = 30 * 60 * 1000;
+const UPDATE_CHECK_TTL_MS = 24 * 60 * 60 * 1000;
 
 // Serializes all chrome.storage.local read-modify-write mutations inside the Service Worker
 // so concurrent alarms, weather refreshes, wallpaper syncs, and Pomodoro actions never clobber each other.
@@ -58,6 +73,9 @@ let soundMutex: Promise<unknown> = Promise.resolve();
 let soundGeneration = 0;
 let creatingOffscreen: Promise<void> | null = null;
 let inFlightWallpaperSync: Promise<PersistedAppState> | null = null;
+let inFlightUpdateCheck: Promise<UpdateInfo | null> | null = null;
+let lastBrowserMediaTabId: number | null = null;
+let lastResolvedTrack: NowPlayingTrack | null = null;
 
 function withStorageLock<T>(task: () => Promise<T>): Promise<T> {
   const next = storageMutex.then(task, task);
@@ -98,6 +116,189 @@ async function ensureAlarms(): Promise<void> {
   if (!names.has(ALARM_WALLPAPERS)) {
     await chrome.alarms.create(ALARM_WALLPAPERS, { periodInMinutes: 360 });
   }
+  if (!names.has(ALARM_UPDATES)) {
+    await chrome.alarms.create(ALARM_UPDATES, { periodInMinutes: 1440 });
+  }
+}
+
+async function checkForUpdates(force = false): Promise<UpdateInfo | null> {
+  if (!force && inFlightUpdateCheck) {
+    return inFlightUpdateCheck;
+  }
+
+  const pending = (async () => {
+    const state = await readPersistedState();
+    if (!force && !state.settings.checkForUpdates) {
+      return state.updateInfo;
+    }
+
+    const existing = state.updateInfo;
+    if (!force && existing && Date.now() - existing.checkedAt < UPDATE_CHECK_TTL_MS) {
+      return existing;
+    }
+
+    const latest = await fetchLatestGitHubRelease();
+    const nextState = await mutatePersistedState((current) => ({
+      ...current,
+      updateInfo: latest,
+      dismissedUpdateVersion:
+        force && latest && current.dismissedUpdateVersion === latest.latestVersion
+          ? null
+          : current.dismissedUpdateVersion,
+    }));
+    return nextState.updateInfo;
+  })().finally(() => {
+    if (inFlightUpdateCheck === pending) {
+      inFlightUpdateCheck = null;
+    }
+  });
+
+  if (!force) {
+    inFlightUpdateCheck = pending;
+  }
+  return pending;
+}
+
+// ============================================================================
+// Hybrid Media Notch Engine (Spotify PKCE + Browser Audio Tabs)
+// ============================================================================
+
+async function getHybridNowPlaying(): Promise<NowPlayingTrack | null> {
+  const state = await readPersistedState();
+  if (!state.settings.showMediaNotch) {
+    lastResolvedTrack = null;
+    return null;
+  }
+
+  const [spotifyTrack, browserTrack] = await Promise.all([
+    fetchSpotifyNowPlaying().catch(() => null),
+    state.settings.mediaBrowserTabsEnabled
+      ? detectBrowserNowPlaying(lastBrowserMediaTabId).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  if (browserTrack?.tabId !== undefined) {
+    lastBrowserMediaTabId = browserTrack.tabId;
+  } else {
+    lastBrowserMediaTabId = null;
+  }
+
+  let resolved: NowPlayingTrack | null = null;
+  if (spotifyTrack?.isPlaying) {
+    resolved = spotifyTrack;
+  } else if (browserTrack?.isPlaying) {
+    resolved = browserTrack;
+  } else if (spotifyTrack) {
+    resolved = spotifyTrack;
+  } else if (browserTrack) {
+    resolved = browserTrack;
+  }
+
+  if (resolved?.artworkUrl) {
+    const accentColor = await extractArtworkAccentColor(resolved.artworkUrl);
+    if (accentColor) {
+      resolved = { ...resolved, accentColor };
+    }
+  }
+
+  lastResolvedTrack = resolved;
+  return resolved;
+}
+
+async function handleMediaControl(
+  action: MediaControlAction,
+  options?: { positionMs?: number; volumePercent?: number; tabId?: number }
+): Promise<NowPlayingTrack | null> {
+  const explicitTabId = options?.tabId;
+  const track = lastResolvedTrack ?? (await getHybridNowPlaying());
+
+  if (action === 'focusTab') {
+    const targetTabId = explicitTabId ?? track?.tabId;
+    if (targetTabId !== undefined) {
+      await controlBrowserMedia(targetTabId, 'focusTab');
+    }
+    return track;
+  }
+
+  // If the UI explicitly targeted a browser tab, control it directly even if the SW just woke up
+  if (explicitTabId !== undefined && (!track || track.source === 'browser')) {
+    lastBrowserMediaTabId = explicitTabId;
+    await controlBrowserMedia(explicitTabId, action, {
+      positionMs: options?.positionMs,
+      volumePercent: options?.volumePercent,
+    });
+    const delayMs = action === 'next' || action === 'previous' ? 450 : 120;
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    return getHybridNowPlaying();
+  }
+
+  if (!track) {
+    throw new Error('No active media session found.');
+  }
+
+  if (track.source === 'spotify') {
+    const expectedPlaying = action === 'toggle' ? !track.isPlaying : track.isPlaying;
+    await controlSpotifyPlayback(action, {
+      isCurrentlyPlaying: track.isPlaying,
+      positionMs: options?.positionMs,
+      volumePercent: options?.volumePercent,
+    });
+
+    // For volume/seek/toggle, Spotify's GET /me/player is eventually consistent (500-1200ms lag).
+    // Preserve the newly applied local state so the UI stays snappy without snapping back.
+    if (action === 'volume' && typeof options?.volumePercent === 'number') {
+      const updated: NowPlayingTrack = {
+        ...track,
+        volumePercent: Math.max(0, Math.min(100, Math.round(options.volumePercent))),
+      };
+      lastResolvedTrack = updated;
+      return updated;
+    }
+
+    if (action === 'toggle') {
+      const elapsed = track.isPlaying ? Math.max(0, Date.now() - track.updatedAt) : 0;
+      const frozenProgress =
+        typeof track.progressMs === 'number'
+          ? typeof track.durationMs === 'number'
+            ? Math.min(track.durationMs, track.progressMs + elapsed)
+            : track.progressMs + elapsed
+          : undefined;
+      const updated: NowPlayingTrack = {
+        ...track,
+        isPlaying: expectedPlaying,
+        progressMs: frozenProgress,
+        updatedAt: Date.now(),
+      };
+      lastResolvedTrack = updated;
+      return updated;
+    }
+
+    if (action === 'seek' && typeof options?.positionMs === 'number') {
+      const updated: NowPlayingTrack = {
+        ...track,
+        progressMs: Math.max(0, Math.round(options.positionMs)),
+        updatedAt: Date.now(),
+      };
+      lastResolvedTrack = updated;
+      return updated;
+    }
+
+    // For next/previous, give Spotify a moment to switch tracks then fetch the fresh track
+    await new Promise((resolve) => setTimeout(resolve, 550));
+    return getHybridNowPlaying();
+  }
+
+  if (track.tabId !== undefined) {
+    await controlBrowserMedia(track.tabId, action, {
+      positionMs: options?.positionMs,
+      volumePercent: options?.volumePercent,
+    });
+    const delayMs = action === 'next' || action === 'previous' ? 450 : 120;
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    return getHybridNowPlaying();
+  }
+
+  return getHybridNowPlaying();
 }
 
 async function refreshWeather(force = false): Promise<PersistedAppState> {
@@ -1054,7 +1255,11 @@ chrome.runtime.onInstalled.addListener(async (details) => {
     await ensureAlarms();
     await reconcilePomodoroAlarm();
     await syncSiteBlockerRules();
-    await Promise.allSettled([refreshWeather(true), refreshConfiguredDailyWallpapers(false)]);
+    await Promise.allSettled([
+      refreshWeather(true),
+      refreshConfiguredDailyWallpapers(false),
+      checkForUpdates(false),
+    ]);
   } catch (err) {
     console.error('[SW] onInstalled error:', err);
   }
@@ -1065,7 +1270,11 @@ chrome.runtime.onStartup.addListener(async () => {
     await ensureAlarms();
     await reconcilePomodoroAlarm();
     await syncSiteBlockerRules();
-    await Promise.allSettled([refreshWeather(false), refreshConfiguredDailyWallpapers(false)]);
+    await Promise.allSettled([
+      refreshWeather(false),
+      refreshConfiguredDailyWallpapers(false),
+      checkForUpdates(false),
+    ]);
   } catch (err) {
     console.error('[SW] onStartup error:', err);
   }
@@ -1100,6 +1309,8 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
       await refreshWeather(true);
     } else if (alarm.name === ALARM_WALLPAPERS) {
       await refreshConfiguredDailyWallpapers(false);
+    } else if (alarm.name === ALARM_UPDATES) {
+      await checkForUpdates(false);
     } else if (alarm.name === ALARM_POMODORO) {
       await checkAndCompletePomodoro();
     } else if (alarm.name === ALARM_BLOCKER_SNOOZE) {
@@ -1247,6 +1458,41 @@ chrome.runtime.onMessage.addListener(
               tabStashes: [validated, ...latest.tabStashes],
             }));
             sendResponse({ ok: true, data: nextState.tabStashes as TabStashCollection[] });
+            return;
+          }
+          case 'CHECK_FOR_UPDATES': {
+            const data = await checkForUpdates(Boolean(msg.force));
+            sendResponse({ ok: true, data });
+            return;
+          }
+          case 'MEDIA_GET_NOW_PLAYING': {
+            const data = await getHybridNowPlaying();
+            sendResponse({ ok: true, data });
+            return;
+          }
+          case 'MEDIA_CONTROL': {
+            const data = await handleMediaControl(msg.action, {
+              positionMs: msg.positionMs,
+              volumePercent: msg.volumePercent,
+              tabId: msg.tabId,
+            });
+            sendResponse({ ok: true, data });
+            return;
+          }
+          case 'SPOTIFY_CONNECT': {
+            const data = await connectSpotifyWithPkce(msg.clientId);
+            sendResponse({ ok: true, data });
+            return;
+          }
+          case 'SPOTIFY_DISCONNECT': {
+            await disconnectSpotify();
+            lastResolvedTrack = null;
+            sendResponse({ ok: true, data: { connected: false } });
+            return;
+          }
+          case 'SPOTIFY_GET_STATUS': {
+            const data = await getSpotifyConnectionStatus();
+            sendResponse({ ok: true, data });
             return;
           }
           default:

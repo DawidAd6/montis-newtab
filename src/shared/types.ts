@@ -222,6 +222,49 @@ export interface PomodoroState {
   config: PomodoroConfig;
 }
 
+export type MediaSourceKind = 'spotify' | 'browser';
+export type MediaControlAction = 'toggle' | 'next' | 'previous' | 'seek' | 'volume' | 'focusTab';
+
+export interface NowPlayingTrack {
+  source: MediaSourceKind;
+  isPlaying: boolean;
+  title: string;
+  artist: string;
+  album?: string;
+  artworkUrl?: string;
+  /** Vibrant OKLCH accent color sampled from the album artwork for the equalizer bars */
+  accentColor?: string;
+  progressMs?: number;
+  durationMs?: number;
+  volumePercent?: number;
+  supportsVolume?: boolean;
+  updatedAt: number;
+  canControl: boolean;
+  /** Spotify-specific metadata */
+  deviceName?: string;
+  trackUrl?: string;
+  /** Browser-tab-specific metadata */
+  tabId?: number;
+  tabFaviconUrl?: string;
+  siteName?: string;
+}
+
+export interface SpotifyConnectionStatus {
+  connected: boolean;
+  displayName?: string;
+  product?: string;
+  error?: string;
+}
+
+export interface UpdateInfo {
+  latestVersion: string;
+  tagName: string;
+  releaseUrl: string;
+  downloadUrl: string;
+  publishedAt?: string;
+  checkedAt: number;
+}
+
 export interface UserSettings {
   userName: string;
   clockFormat: ClockFormat;
@@ -247,6 +290,11 @@ export interface UserSettings {
   showBlockerWidget: boolean;
   showTabStashWidget: boolean;
   stashSkipPinned: boolean;
+  showMediaNotch: boolean;
+  mediaBrowserTabsEnabled: boolean;
+  /** Optional user-provided Spotify OAuth PKCE Client ID (stored strictly locally, never exported) */
+  spotifyClientId: string;
+  checkForUpdates: boolean;
 }
 
 export interface PersistedAppState {
@@ -263,6 +311,10 @@ export interface PersistedAppState {
   weatherCache: WeatherData | null;
   quotes: QuoteItem[];
   activeQuoteId: string;
+  /** Local date (YYYY-MM-DD) when the daily quote was last auto-rotated */
+  lastDailyQuoteDate: string | null;
+  /** Built-in quote IDs explicitly deleted by the user so upgrades never re-add them */
+  removedQuoteIds: string[];
   taskLists: TaskList[];
   activeTaskListId: string;
   tasks: TaskItem[];
@@ -273,6 +325,8 @@ export interface PersistedAppState {
   customSounds: CustomSoundItem[];
   siteBlocker: SiteBlockerState;
   tabStashes: TabStashCollection[];
+  updateInfo: UpdateInfo | null;
+  dismissedUpdateVersion: string | null;
 }
 
 export interface BootSnapshot {
@@ -308,7 +362,19 @@ export type RuntimeMessage =
   | { type: 'BLOCKER_SYNC' }
   | { type: 'BLOCKER_SNOOZE_DOMAIN'; domain: string; minutes?: number }
   | { type: 'BLOCKER_CLEAR_SNOOZE'; domain: string }
-  | { type: 'TAB_STASH_SAVE'; collection: TabStashCollection };
+  | { type: 'TAB_STASH_SAVE'; collection: TabStashCollection }
+  | { type: 'CHECK_FOR_UPDATES'; force?: boolean }
+  | { type: 'MEDIA_GET_NOW_PLAYING' }
+  | {
+      type: 'MEDIA_CONTROL';
+      action: MediaControlAction;
+      positionMs?: number;
+      volumePercent?: number;
+      tabId?: number;
+    }
+  | { type: 'SPOTIFY_CONNECT'; clientId: string }
+  | { type: 'SPOTIFY_DISCONNECT' }
+  | { type: 'SPOTIFY_GET_STATUS' };
 
 export type OffscreenMessage =
   | {

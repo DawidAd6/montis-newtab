@@ -12,6 +12,7 @@ import {
   Timer,
 } from 'lucide-react';
 import { extractShortLocation } from '../../shared/api/bing';
+import { getCurrentExtensionVersion, isNewerVersion } from '../../shared/api/updates';
 import { formatCountdown } from '../../shared/pomodoro';
 import { getSiteBlockerStatus } from '../../shared/siteBlocker';
 import { hasAudibleActiveTrack } from '../../shared/sounds';
@@ -28,7 +29,7 @@ export type BottomBarPopoverTarget =
   | 'stash';
 
 interface BottomBarProps {
-  activePopover: 'none' | 'links' | 'weather' | BottomBarPopoverTarget;
+  activePopover: 'none' | 'links' | 'weather' | 'media' | BottomBarPopoverTarget;
   onTogglePopover: (target: BottomBarPopoverTarget) => void;
   onToggleFocusMode: () => void;
 }
@@ -55,6 +56,8 @@ export function BottomBar({
   const activeWallpaperId = useAppStore((s) => s.activeWallpaperId);
   const pinnedWallpaperId = useAppStore((s) => s.pinnedWallpaperId);
   const wallpaperCatalog = useAppStore((s) => s.wallpaperCatalog);
+  const updateInfo = useAppStore((s) => s.updateInfo);
+  const dismissedUpdateVersion = useAppStore((s) => s.dismissedUpdateVersion);
   const isSwitching = useAppStore((s) => s.isSwitchingWallpaper);
   const nextWallpaper = useAppStore((s) => s.nextWallpaper);
 
@@ -98,12 +101,19 @@ export function BottomBar({
   const isSoundsAudible = hasAudibleActiveTrack(soundMixer);
   const blockerStatus = getSiteBlockerStatus({ settings, pomodoro, siteBlocker });
   const isBlockerEnforcing = blockerStatus.active && blockerStatus.activeDomains.length > 0;
+  const currentVersion = getCurrentExtensionVersion();
+  const hasAvailableUpdate = Boolean(
+    settings.checkForUpdates &&
+      updateInfo &&
+      isNewerVersion(updateInfo.latestVersion, currentVersion) &&
+      dismissedUpdateVersion !== updateInfo.latestVersion
+  );
 
   return (
-    <footer className="pointer-events-none fixed inset-x-0 bottom-0 z-20 grid grid-cols-[1fr_auto_1fr] items-center gap-3 px-5 pb-4">
+    <footer className="pointer-events-none fixed inset-x-0 bottom-0 z-20 grid grid-cols-[1fr_auto_1fr] items-end gap-3 px-5 pb-4">
       {/* Bottom-left: Settings + concise wallpaper location + quick switch on hover */}
       <div
-        className={`group/caption pointer-events-auto flex min-w-0 items-center gap-2.5 transition-opacity ${
+        className={`group/caption pointer-events-auto flex min-h-8 min-w-0 items-center gap-2.5 transition-opacity ${
           focusMode ? 'opacity-35 hover:opacity-100 focus-within:opacity-100' : 'opacity-100'
         }`}
       >
@@ -112,19 +122,33 @@ export function BottomBar({
           data-settings-trigger="true"
           onClick={() => onTogglePopover('settings')}
           aria-expanded={settingsOpen}
-          aria-label="Settings"
-          title="Settings"
-          className={`flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full transition ${
+          aria-label={
+            hasAvailableUpdate && updateInfo
+              ? `Settings (Update v${updateInfo.latestVersion} available)`
+              : 'Settings'
+          }
+          title={
+            hasAvailableUpdate && updateInfo
+              ? `Settings — Update v${updateInfo.latestVersion} available`
+              : 'Settings'
+          }
+          className={`relative flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full transition ${
             settingsOpen
               ? 'glass-surface glass-surface--pill glass-surface--interactive text-white'
               : 'text-white/80 hover:bg-white/14 hover:text-white'
           }`}
         >
           <SlidersHorizontal className="h-[17px] w-[17px] stroke-[1.7] drop-shadow-[0_1px_4px_rgba(0,0,0,0.45)]" />
+          {hasAvailableUpdate && (
+            <span
+              aria-hidden="true"
+              className="absolute top-1 right-1 h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)] ring-2 ring-black/30"
+            />
+          )}
         </button>
 
         {!focusMode && showCaption && activeWallpaper && (
-          <div className="flex min-w-0 items-center gap-1.5">
+          <div className="hidden min-w-0 items-center gap-1.5 sm:flex">
             {isWallpaperPinned && (
               <Pin
                 aria-label="Wallpaper pinned"
@@ -152,8 +176,8 @@ export function BottomBar({
         )}
       </div>
 
-      {/* Bottom-center: Optional minimalist quote (hidden in Focus Mode) */}
-      <div className="pointer-events-auto flex min-w-0 justify-center">
+      {/* Bottom-center: Optional minimalist quote (hidden in Focus Mode and narrower windows) */}
+      <div className="pointer-events-auto hidden min-h-8 min-w-0 items-center justify-center lg:flex">
         {!focusMode && showQuotes && activeQuote && (
           <button
             type="button"
@@ -179,7 +203,7 @@ export function BottomBar({
 
       {/* Bottom-right: Focus Mode, Pomodoro, Notes, Tasks */}
       <div
-        className={`pointer-events-auto flex items-center justify-end gap-1.5 transition-opacity ${
+        className={`pointer-events-auto flex min-h-8 items-center justify-end gap-1.5 transition-opacity ${
           focusMode ? 'opacity-45 hover:opacity-100 focus-within:opacity-100' : 'opacity-100'
         }`}
       >
@@ -339,7 +363,7 @@ export function BottomBar({
             }`}
           >
             <CheckSquare className="h-3.5 w-3.5 stroke-[1.8] drop-shadow-[0_1px_4px_rgba(0,0,0,0.45)]" />
-            <span className="[text-shadow:var(--text-shadow-subtle)]">Tasks</span>
+            <span className="hidden [text-shadow:var(--text-shadow-subtle)] sm:inline">Tasks</span>
             {openTasksCount > 0 && (
               <span className="rounded-full bg-white/18 px-1.5 py-0.5 text-[10px] leading-none tabular-nums text-white">
                 {openTasksCount}

@@ -1,21 +1,28 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  ArrowUpRight,
   Check,
+  Copy,
+  Disc3,
   Download,
   Eye,
   EyeOff,
   ImagePlus,
+  Link2,
   Pin,
   Plus,
   RefreshCw,
   RotateCcw,
   Sparkles,
   Trash2,
+  Unlink2,
   Upload,
   X,
 } from 'lucide-react';
 import { extractShortLocation } from '../../shared/api/bing';
+import { getSpotifyRedirectUrl } from '../../shared/api/spotify';
+import { getCurrentExtensionVersion, isNewerVersion } from '../../shared/api/updates';
 import { FONT_OPTIONS, UNSPLASH_QUERY_PRESETS } from '../../shared/defaults';
 import { createExportPayload, parseImportPayload } from '../../shared/storage';
 import { useAppStore } from '../store/useAppStore';
@@ -40,14 +47,14 @@ function ToggleRow({ label, description, checked, onChange }: ToggleRowProps) {
         role="switch"
         aria-checked={checked}
         onClick={() => onChange(!checked)}
-        className={`relative h-5 w-9 shrink-0 cursor-pointer rounded-full transition-colors ${
+        className={`relative flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
           checked
             ? 'bg-[var(--pm-accent)] shadow-[inset_0_1px_0_rgba(255,255,255,0.3)]'
             : 'bg-white/18'
         }`}
       >
         <span
-          className={`block h-4 w-4 translate-y-[2px] rounded-full bg-white shadow-sm transition-transform ${
+          className={`block h-4 w-4 rounded-full bg-white shadow-sm transition-transform ${
             checked ? 'translate-x-[18px]' : 'translate-x-[2px]'
           }`}
         />
@@ -61,7 +68,7 @@ interface SettingsPanelProps {
   onClose: () => void;
 }
 
-type SettingsTab = 'general' | 'photos' | 'style' | 'backup';
+type SettingsTab = 'general' | 'photos' | 'media' | 'style' | 'backup';
 
 export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
   const settings = useAppStore((s) => s.settings);
@@ -74,6 +81,8 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
   const weatherCache = useAppStore((s) => s.weatherCache);
   const quotes = useAppStore((s) => s.quotes);
   const activeQuoteId = useAppStore((s) => s.activeQuoteId);
+  const lastDailyQuoteDate = useAppStore((s) => s.lastDailyQuoteDate);
+  const removedQuoteIds = useAppStore((s) => s.removedQuoteIds);
   const taskLists = useAppStore((s) => s.taskLists);
   const activeTaskListId = useAppStore((s) => s.activeTaskListId);
   const tasks = useAppStore((s) => s.tasks);
@@ -84,7 +93,12 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
   const customSounds = useAppStore((s) => s.customSounds);
   const siteBlocker = useAppStore((s) => s.siteBlocker);
   const tabStashes = useAppStore((s) => s.tabStashes);
+  const updateInfo = useAppStore((s) => s.updateInfo);
+  const dismissedUpdateVersion = useAppStore((s) => s.dismissedUpdateVersion);
+  const spotifyStatus = useAppStore((s) => s.spotifyStatus);
   const isSwitchingWallpaper = useAppStore((s) => s.isSwitchingWallpaper);
+  const isCheckingUpdates = useAppStore((s) => s.isCheckingUpdates);
+  const isConnectingSpotify = useAppStore((s) => s.isConnectingSpotify);
 
   const updateSettings = useAppStore((s) => s.updateSettings);
   const selectWallpaper = useAppStore((s) => s.selectWallpaper);
@@ -93,6 +107,10 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
   const deleteCustomWallpaper = useAppStore((s) => s.deleteCustomWallpaper);
   const refreshWallpapers = useAppStore((s) => s.refreshWallpapers);
   const refreshUnsplash = useAppStore((s) => s.refreshUnsplash);
+  const checkForUpdates = useAppStore((s) => s.checkForUpdates);
+  const dismissUpdate = useAppStore((s) => s.dismissUpdate);
+  const connectSpotify = useAppStore((s) => s.connectSpotify);
+  const disconnectSpotify = useAppStore((s) => s.disconnectSpotify);
   const addQuote = useAppStore((s) => s.addQuote);
   const removeQuote = useAppStore((s) => s.removeQuote);
   const selectQuote = useAppStore((s) => s.selectQuote);
@@ -108,11 +126,22 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
     null
   );
   const [photoStatus, setPhotoStatus] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [mediaStatus, setMediaStatus] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
   const [showUnsplashKey, setShowUnsplashKey] = useState(false);
+  const [showSpotifyClientId, setShowSpotifyClientId] = useState(false);
+  const [copiedRedirect, setCopiedRedirect] = useState(false);
   const [quoteText, setQuoteText] = useState('');
   const [quoteAuthor, setQuoteAuthor] = useState('');
   const [confirmReset, setConfirmReset] = useState(false);
+
+  const currentVersion = getCurrentExtensionVersion();
+  const spotifyRedirectUrl = getSpotifyRedirectUrl();
+  const hasAvailableUpdate = Boolean(
+    updateInfo &&
+      isNewerVersion(updateInfo.latestVersion, currentVersion) &&
+      dismissedUpdateVersion !== updateInfo.latestVersion
+  );
 
   const activeWallpaper =
     wallpaperCatalog.find((w) => w.id === activeWallpaperId) ?? wallpaperCatalog[0];
@@ -203,6 +232,8 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
       weatherCache,
       quotes,
       activeQuoteId,
+      lastDailyQuoteDate,
+      removedQuoteIds,
       taskLists,
       activeTaskListId,
       tasks,
@@ -213,6 +244,8 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
       customSounds,
       siteBlocker,
       tabStashes,
+      updateInfo,
+      dismissedUpdateVersion,
     });
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -234,7 +267,11 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
     if (!file) return;
     try {
       const text = await file.text();
-      const parsed = parseImportPayload(text, settings.unsplashAccessKey);
+      const parsed = parseImportPayload(
+        text,
+        settings.unsplashAccessKey,
+        settings.spotifyClientId
+      );
       await replaceImportedConfig(parsed);
       setStatusMessage({
         kind: 'ok',
@@ -258,6 +295,62 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
     setStatusMessage({ kind: 'ok', text: 'Restored default settings and starter workspace.' });
   };
 
+  const handleCheckUpdates = async () => {
+    setStatusMessage(null);
+    const res = await checkForUpdates(true);
+    if (!res.ok) {
+      setStatusMessage({ kind: 'err', text: res.error || 'Could not check GitHub Releases.' });
+      return;
+    }
+    const latest = res.data;
+    if (latest && isNewerVersion(latest.latestVersion, currentVersion)) {
+      setStatusMessage({
+        kind: 'ok',
+        text: `Update v${latest.latestVersion} is available on GitHub Releases.`,
+      });
+    } else {
+      setStatusMessage({
+        kind: 'ok',
+        text: `You're up to date (Montis v${currentVersion}).`,
+      });
+    }
+  };
+
+  const handleConnectSpotify = async () => {
+    setMediaStatus(null);
+    const res = await connectSpotify(settings.spotifyClientId);
+    if (res.ok && res.data?.connected) {
+      setMediaStatus({
+        kind: 'ok',
+        text: res.data.displayName
+          ? `Connected to Spotify as ${res.data.displayName}.`
+          : 'Connected to Spotify.',
+      });
+    } else {
+      setMediaStatus({
+        kind: 'err',
+        text: res.error || 'Could not connect to Spotify.',
+      });
+    }
+  };
+
+  const handleDisconnectSpotify = async () => {
+    setMediaStatus(null);
+    await disconnectSpotify();
+    setMediaStatus({ kind: 'ok', text: 'Disconnected Spotify account.' });
+  };
+
+  const handleCopyRedirectUrl = async () => {
+    if (!spotifyRedirectUrl) return;
+    try {
+      await navigator.clipboard.writeText(spotifyRedirectUrl);
+      setCopiedRedirect(true);
+      window.setTimeout(() => setCopiedRedirect(false), 1800);
+    } catch {
+      // Ignore clipboard failures
+    }
+  };
+
   const getSourceLabel = (source: string, dateKey?: string) => {
     if (source === 'custom') return 'Custom Upload · IndexedDB';
     if (source === 'unsplash') return 'Unsplash';
@@ -275,7 +368,9 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
         <div className="mb-3 flex shrink-0 items-center justify-between">
           <div>
             <h2 className="text-sm font-semibold tracking-tight text-white">Settings</h2>
-            <p className="text-[11px] text-white/66">Montis · Local &amp; Private</p>
+            <p className="text-[11px] text-white/66">
+              Montis v{currentVersion} · Local &amp; Private
+            </p>
           </div>
           <button
             type="button"
@@ -288,12 +383,58 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
           </button>
         </div>
 
+        {/* Non-intrusive GitHub Release update banner */}
+        {hasAvailableUpdate && updateInfo && (
+          <div className="mb-3 shrink-0 rounded-2xl border border-emerald-400/25 bg-emerald-500/14 p-3">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-emerald-100">
+                  Update available · v{updateInfo.latestVersion}
+                </div>
+                <div className="text-[11px] text-emerald-100/75">
+                  Installed: v{currentVersion} · Unzip &amp; reload in Extensions
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void dismissUpdate(updateInfo.latestVersion)}
+                aria-label="Dismiss update notification"
+                title="Dismiss for this version"
+                className="cursor-pointer rounded-full p-1 text-emerald-100/70 transition hover:bg-white/12 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="mt-2.5 flex items-center gap-1.5">
+              <a
+                href={updateInfo.downloadUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center gap-1 rounded-full bg-emerald-400/25 px-2.5 py-1 text-[11px] font-medium text-emerald-50 transition hover:bg-emerald-400/35"
+              >
+                <Download className="h-3 w-3" />
+                Download ZIP
+              </a>
+              <a
+                href={updateInfo.releaseUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center gap-1 rounded-full bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white/88 transition hover:bg-white/18 hover:text-white"
+              >
+                Release notes
+                <ArrowUpRight className="h-3 w-3" />
+              </a>
+            </div>
+          </div>
+        )}
+
         {/* macOS Segmented Navigation Pill */}
         <div className="glass-segmented mb-4 w-full shrink-0" role="tablist" aria-label="Settings sections">
           {(
             [
               ['general', 'General'],
               ['photos', 'Photos'],
+              ['media', 'Media'],
               ['style', 'Style'],
               ['backup', 'Backup'],
             ] as const
@@ -307,7 +448,7 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
                 setTab(id);
                 setConfirmReset(false);
               }}
-              className={`glass-segmented__btn flex-1 cursor-pointer px-2.5 py-1.5 text-xs font-medium ${
+              className={`glass-segmented__btn flex-1 cursor-pointer px-2 py-1.5 text-[11px] font-medium ${
                 tab === id ? 'glass-segmented__btn--active' : ''
               }`}
             >
@@ -390,6 +531,12 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
                   label="Show Weather widget"
                   checked={settings.showWeather}
                   onChange={(v) => void updateSettings({ showWeather: v })}
+                />
+                <ToggleRow
+                  label="Show Media Notch"
+                  description="Top-center Now Playing island (Spotify & browser audio)"
+                  checked={settings.showMediaNotch}
+                  onChange={(v) => void updateSettings({ showMediaNotch: v })}
                 />
                 <ToggleRow
                   label="Show Tasks widget"
@@ -682,6 +829,180 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
             </>
           )}
 
+          {tab === 'media' && (
+            <div className="space-y-3.5">
+              <div className="divide-y divide-white/[0.08] border-b border-white/[0.08] pb-2">
+                <ToggleRow
+                  label="Media Notch"
+                  description="Shows a top-center Now Playing island whenever audio is playing"
+                  checked={settings.showMediaNotch}
+                  onChange={(v) => void updateSettings({ showMediaNotch: v })}
+                />
+                <ToggleRow
+                  label="Browser Audio Tabs"
+                  description="Auto-detects YouTube, YouTube Music, Spotify Web & SoundCloud"
+                  checked={settings.mediaBrowserTabsEnabled}
+                  onChange={(v) => void updateSettings({ mediaBrowserTabsEnabled: v })}
+                />
+              </div>
+
+              {/* Spotify Connect (Desktop / Phone / Web via OAuth PKCE) */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="flex h-6 w-6 items-center justify-center rounded-full bg-emerald-400/18 text-emerald-200">
+                      <Disc3 className="h-3.5 w-3.5" />
+                    </span>
+                    <div>
+                      <div className="text-xs font-semibold text-white">Spotify Connect</div>
+                      <div className="text-[10px] text-white/64">
+                        Desktop &amp; mobile playback via local OAuth PKCE
+                      </div>
+                    </div>
+                  </div>
+
+                  {spotifyStatus.connected && (
+                    <span className="rounded-full bg-emerald-400/20 px-2 py-0.5 text-[10px] font-medium text-emerald-100">
+                      Connected
+                    </span>
+                  )}
+                </div>
+
+                {spotifyStatus.connected && (
+                  <div className="flex items-center justify-between gap-2 rounded-xl bg-white/[0.07] px-3 py-2">
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-medium text-white">
+                        {spotifyStatus.displayName || 'Spotify Account'}
+                      </div>
+                      <div className="text-[10px] text-white/62">
+                        {spotifyStatus.product === 'premium'
+                          ? 'Premium · Full playback controls'
+                          : 'Now Playing synced locally'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleDisconnectSpotify()}
+                      className="flex shrink-0 cursor-pointer items-center gap-1 rounded-full bg-red-500/20 px-2.5 py-1 text-[11px] font-medium text-red-100 transition hover:bg-red-500/30"
+                    >
+                      <Unlink2 className="h-3 w-3" />
+                      Disconnect
+                    </button>
+                  </div>
+                )}
+
+                <div>
+                  <label
+                    htmlFor="spotify-client-id"
+                    className="mb-1 block text-[10px] font-medium uppercase tracking-wider text-white/68"
+                  >
+                    Spotify Client ID (Local Only)
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="spotify-client-id"
+                      type={showSpotifyClientId ? 'text' : 'password'}
+                      value={settings.spotifyClientId}
+                      onChange={(e) =>
+                        void updateSettings({ spotifyClientId: e.target.value })
+                      }
+                      placeholder="Paste your Spotify App Client ID"
+                      autoComplete="off"
+                      className="glass-field w-full rounded-xl py-1.5 pr-9 pl-3 text-xs text-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowSpotifyClientId((v) => !v)}
+                      aria-label={showSpotifyClientId ? 'Hide Client ID' : 'Show Client ID'}
+                      className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer rounded-full p-1 text-white/65 hover:text-white"
+                    >
+                      {showSpotifyClientId ? (
+                        <EyeOff className="h-3.5 w-3.5" />
+                      ) : (
+                        <Eye className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-1 flex items-center justify-between">
+                    <span className="text-[10px] font-medium uppercase tracking-wider text-white/68">
+                      Redirect URI (paste into Spotify Dashboard)
+                    </span>
+                    <button
+                      type="button"
+                      disabled={!spotifyRedirectUrl}
+                      onClick={() => void handleCopyRedirectUrl()}
+                      className="flex cursor-pointer items-center gap-1 rounded-full bg-white/10 px-2 py-0.5 text-[10px] font-medium text-white/85 transition hover:bg-white/20 disabled:opacity-45"
+                    >
+                      {copiedRedirect ? (
+                        <>
+                          <Check className="h-2.5 w-2.5 text-emerald-200" />
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-2.5 w-2.5" />
+                          Copy
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <div className="truncate rounded-xl bg-black/25 px-3 py-1.5 font-mono text-[10px] text-white/78 select-all">
+                    {spotifyRedirectUrl || 'Available when loaded as a Chrome extension'}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={isConnectingSpotify || !settings.spotifyClientId.trim()}
+                  onClick={() => void handleConnectSpotify()}
+                  className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-emerald-500/28 px-3 py-2 text-xs font-medium text-emerald-50 shadow-[inset_0_1px_0_rgba(255,255,255,0.28)] transition hover:bg-emerald-500/38 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {isConnectingSpotify ? (
+                    <>
+                      <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                      Connecting to Spotify...
+                    </>
+                  ) : (
+                    <>
+                      <Link2 className="h-3.5 w-3.5" />
+                      {spotifyStatus.connected ? 'Reconnect Spotify' : 'Connect Spotify'}
+                    </>
+                  )}
+                </button>
+
+                <p className="text-[10px] leading-relaxed text-white/58">
+                  Create a free app at{' '}
+                  <a
+                    href="https://developer.spotify.com/dashboard"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-white/82 underline decoration-white/35 underline-offset-2 hover:text-white"
+                  >
+                    developer.spotify.com/dashboard
+                  </a>
+                  , enable Web API, add the Redirect URI above, and paste your Client ID here.
+                  Tokens stay 100% local and are excluded from backups.
+                </p>
+
+                {mediaStatus && (
+                  <div
+                    role="status"
+                    className={`rounded-xl px-3 py-1.5 text-[11px] ${
+                      mediaStatus.kind === 'ok'
+                        ? 'bg-emerald-500/20 text-emerald-100'
+                        : 'bg-red-500/20 text-red-100'
+                    }`}
+                  >
+                    {mediaStatus.text}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {tab === 'style' && (
             <>
               <div className="border-b border-white/[0.08] pb-2.5">
@@ -749,7 +1070,7 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
               <div className="space-y-2.5">
                 <ToggleRow
                   label="Bottom-Center Quote"
-                  description="Display a minimalist quote at the bottom center"
+                  description="Rotates daily from 60 curated offline quotes + your custom ones"
                   checked={settings.showQuotes}
                   onChange={(v) => void updateSettings({ showQuotes: v })}
                 />
@@ -782,7 +1103,11 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
                   </div>
                 </form>
 
-                <ul>
+                <div className="text-[10px] font-medium uppercase tracking-wider text-white/58">
+                  Library ({quotes.length})
+                </div>
+
+                <ul className="glass-scroll max-h-48 overflow-y-auto pr-1">
                   {quotes.map((q) => {
                     const isSelected = q.id === activeQuoteId;
                     return (
@@ -854,6 +1179,24 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
                   onChange={(e) => void handleImportFile(e)}
                   className="hidden"
                 />
+              </div>
+
+              <div className="space-y-2 border-t border-white/[0.08] pt-3">
+                <ToggleRow
+                  label="Check for updates"
+                  description="Checks GitHub Releases once daily (anonymous, no telemetry)"
+                  checked={settings.checkForUpdates}
+                  onChange={(v) => void updateSettings({ checkForUpdates: v })}
+                />
+                <button
+                  type="button"
+                  disabled={isCheckingUpdates}
+                  onClick={() => void handleCheckUpdates()}
+                  className="glass-icon-btn flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium text-white disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${isCheckingUpdates ? 'animate-spin' : ''}`} />
+                  {isCheckingUpdates ? 'Checking GitHub Releases...' : `Check for Updates (v${currentVersion})`}
+                </button>
               </div>
 
               <div className="border-t border-white/[0.08] pt-3">

@@ -178,3 +178,91 @@ export async function analyzeImageBitmap(
     lqip,
   };
 }
+
+const ARTWORK_ACCENT_CACHE = new Map<string, string>();
+const MAX_ARTWORK_ACCENT_CACHE = 32;
+
+/**
+ * Extracts a vivid, luminous OKLCH accent color from an album cover using 12 hue buckets
+ * so contrasting cover colors never cancel out into mud. Returns crisp soft white for B&W covers.
+ */
+export function extractVibrantAccentFromBitmap(bitmap: ImageBitmap): string {
+  const size = 24;
+  const canvas = new OffscreenCanvas(size, size);
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return 'rgb(255 255 255 / 0.9)';
+
+  ctx.drawImage(bitmap, 0, 0, size, size);
+  const { data } = ctx.getImageData(0, 0, size, size);
+
+  // 12 hue bins (30 deg each) weighted by chroma so vibrant accents win cleanly
+  const binWeights = new Float64Array(12);
+  const binSin = new Float64Array(12);
+  const binCos = new Float64Array(12);
+  const binChroma = new Float64Array(12);
+
+  for (let i = 0; i < data.length; i += 4) {
+    if (data[i + 3] < 128) continue;
+    const { l, c, h } = rgbToOklch(data[i], data[i + 1], data[i + 2]);
+    if (c < 0.045 || l < 0.12 || l > 0.94) continue;
+
+    const bin = Math.floor(h / 30) % 12;
+    const w = Math.pow(c, 1.6) * (0.4 + 0.6 * (1 - Math.abs(l - 0.55)));
+    const rad = (h * Math.PI) / 180;
+    binWeights[bin] += w;
+    binSin[bin] += Math.sin(rad) * w;
+    binCos[bin] += Math.cos(rad) * w;
+    binChroma[bin] += c * w;
+  }
+
+  let bestBin = -1;
+  let bestWeight = 0;
+  for (let b = 0; b < 12; b++) {
+    if (binWeights[b] > bestWeight) {
+      bestWeight = binWeights[b];
+      bestBin = b;
+    }
+  }
+
+  // Monochrome / grayscale cover art -> luminous white bars
+  if (bestBin < 0 || bestWeight < 0.08) {
+    return 'rgb(255 255 255 / 0.9)';
+  }
+
+  const hue = ((Math.atan2(binSin[bestBin], binCos[bestBin]) * 180) / Math.PI + 360) % 360;
+  const avgChroma = binChroma[bestBin] / bestWeight;
+  const vividChroma = Math.max(0.13, Math.min(0.21, avgChroma * 1.15));
+
+  return `oklch(0.80 ${vividChroma.toFixed(3)} ${hue.toFixed(1)})`;
+}
+
+/**
+ * Fetches an artwork URL (CORS-free inside extension SW/pages) and caches its vivid OKLCH accent.
+ */
+export async function extractArtworkAccentColor(
+  artworkUrl: string | undefined
+): Promise<string | undefined> {
+  if (!artworkUrl) return undefined;
+  const cached = ARTWORK_ACCENT_CACHE.get(artworkUrl);
+  if (cached) return cached;
+
+  let bitmap: ImageBitmap | null = null;
+  try {
+    const res = await fetch(artworkUrl);
+    if (!res.ok) return undefined;
+    const blob = await res.blob();
+    bitmap = await createImageBitmap(blob);
+    const accent = extractVibrantAccentFromBitmap(bitmap);
+
+    if (ARTWORK_ACCENT_CACHE.size >= MAX_ARTWORK_ACCENT_CACHE) {
+      const oldestKey = ARTWORK_ACCENT_CACHE.keys().next().value;
+      if (oldestKey) ARTWORK_ACCENT_CACHE.delete(oldestKey);
+    }
+    ARTWORK_ACCENT_CACHE.set(artworkUrl, accent);
+    return accent;
+  } catch {
+    return undefined;
+  } finally {
+    bitmap?.close();
+  }
+}
