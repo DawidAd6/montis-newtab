@@ -8,6 +8,9 @@
     Scenic wallpapers · Adaptive OKLCH glass · Weather &amp; AQI · Tasks &amp; Notes · Pomodoro · Focus Sounds · Site Blocker · Tab Stash
   </p>
   <p>
+    <a href="https://github.com/DawidAd6/montis-newtab/releases/latest">
+      <img alt="Latest Release" src="https://img.shields.io/github/v/release/DawidAd6/montis-newtab?style=flat-square&label=Release&color=22C55E" />
+    </a>
     <img alt="Manifest V3" src="https://img.shields.io/badge/Chrome-Manifest%20V3-4285F4?style=flat-square&logo=googlechrome&logoColor=white" />
     <img alt="React 19" src="https://img.shields.io/badge/React-19-61DAFB?style=flat-square&logo=react&logoColor=black" />
     <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-5.9-3178C6?style=flat-square&logo=typescript&logoColor=white" />
@@ -61,12 +64,25 @@ Montis is **local-first**:
 
 ## Installation (Load Unpacked)
 
-### Prerequisites
+### Option 1: Download Pre-built Release (Recommended)
+
+No Node.js or build tools required:
+
+1. Download the latest `montis-v*.zip` archive from [**GitHub Releases**](https://github.com/DawidAd6/montis-newtab/releases/latest).
+2. Unzip the archive to a permanent folder on your computer.
+3. Open `chrome://extensions` (or `brave://extensions`, `edge://extensions`) in your browser.
+4. Enable **Developer mode** (top-right toggle).
+5. Click **Load unpacked** and select the unzipped folder (the folder containing `manifest.json`).
+6. Open a new tab to launch **Montis**.
+
+### Option 2: Build from Source
+
+#### Prerequisites
 
 - [Node.js](https://nodejs.org/) 20+ and `npm`
 - Any Chromium-based browser (Chrome, Brave, Edge, Arc, Vivaldi, Opera)
 
-### Build from Source
+#### Build & Load
 
 ```bash
 git clone https://github.com/DawidAd6/montis-newtab.git
@@ -75,12 +91,7 @@ npm install
 npm run build
 ```
 
-### Load in Chrome / Chromium
-
-1. Open `chrome://extensions` in your browser.
-2. Enable **Developer mode** (top-right toggle).
-3. Click **Load unpacked** and select the generated `dist/` folder.
-4. Open a new tab to launch **Montis**.
+Then open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the generated `dist/` folder.
 
 ---
 
