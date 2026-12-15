@@ -255,6 +255,10 @@ export interface PersistedAppState {
   links: QuickLink[];
   activeWallpaperId: string;
   pinnedWallpaperId: string | null;
+  /** Daily feed token (e.g. "bing:20261215" or "unsplash:20261215") of the last auto-applied daily wallpaper */
+  lastDailyWallpaperKey: string | null;
+  /** Epoch ms of the last successful remote wallpaper catalog check */
+  lastWallpaperSyncAt: number;
   wallpaperCatalog: WallpaperItem[];
   weatherCache: WeatherData | null;
   quotes: QuoteItem[];

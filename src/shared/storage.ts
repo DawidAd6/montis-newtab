@@ -169,6 +169,18 @@ export function mergeWithDefaults(partial: Partial<PersistedAppState> | undefine
       ? partial.pinnedWallpaperId
       : null;
 
+  const lastDailyWallpaperKey =
+    typeof partial?.lastDailyWallpaperKey === 'string' && partial.lastDailyWallpaperKey.trim()
+      ? partial.lastDailyWallpaperKey.trim()
+      : null;
+
+  const lastWallpaperSyncAt =
+    typeof partial?.lastWallpaperSyncAt === 'number' &&
+    Number.isFinite(partial.lastWallpaperSyncAt) &&
+    partial.lastWallpaperSyncAt > 0
+      ? partial.lastWallpaperSyncAt
+      : 0;
+
   const quotes: QuoteItem[] =
     Array.isArray(partial?.quotes) && partial.quotes.length > 0
       ? partial.quotes.filter(
@@ -255,6 +267,8 @@ export function mergeWithDefaults(partial: Partial<PersistedAppState> | undefine
     links,
     activeWallpaperId,
     pinnedWallpaperId,
+    lastDailyWallpaperKey,
+    lastWallpaperSyncAt,
     wallpaperCatalog: mergedCatalog,
     weatherCache: partial?.weatherCache ?? null,
     quotes: safeQuotes,

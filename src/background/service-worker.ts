@@ -48,6 +48,7 @@ const ALARM_POMODORO = 'montis-pomodoro-end';
 const ALARM_BLOCKER_SNOOZE = 'montis-blocker-snooze';
 const OFFSCREEN_DOCUMENT_PATH = 'offscreen.html';
 const WEATHER_TTL_MS = 15 * 60 * 1000;
+const WALLPAPER_REFRESH_COOLDOWN_MS = 30 * 60 * 1000;
 
 // Serializes all chrome.storage.local read-modify-write mutations inside the Service Worker
 // so concurrent alarms, weather refreshes, wallpaper syncs, and Pomodoro actions never clobber each other.
@@ -56,6 +57,7 @@ let blockerMutex: Promise<unknown> = Promise.resolve();
 let soundMutex: Promise<unknown> = Promise.resolve();
 let soundGeneration = 0;
 let creatingOffscreen: Promise<void> | null = null;
+let inFlightWallpaperSync: Promise<PersistedAppState> | null = null;
 
 function withStorageLock<T>(task: () => Promise<T>): Promise<T> {
   const next = storageMutex.then(task, task);
@@ -121,10 +123,28 @@ async function refreshWeather(force = false): Promise<PersistedAppState> {
   }));
 }
 
+function getLocalDateKey(date = new Date()): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}${month}${day}`;
+}
+
+function computeDailyWallpaperKey(
+  source: 'bing' | 'unsplash',
+  firstIncoming: WallpaperItem
+): string {
+  if (source === 'bing') {
+    return `bing:${firstIncoming.dateKey || firstIncoming.id}`;
+  }
+  return `unsplash:${getLocalDateKey()}`;
+}
+
 function buildMergedCatalog(
   existingCatalog: WallpaperItem[],
   incoming: WallpaperItem[],
-  incomingSource: 'bing' | 'unsplash'
+  incomingSource: 'bing' | 'unsplash',
+  pinnedWallpaperId: string | null = null
 ): WallpaperItem[] {
   const existingById = new Map(existingCatalog.map((w) => [w.id, w]));
 
@@ -143,12 +163,27 @@ function buildMergedCatalog(
     };
   });
 
+  // Preserve a pinned wallpaper from incomingSource even after it ages out of the latest remote batch
+  const pinnedSameSource =
+    pinnedWallpaperId && !mergedIncoming.some((w) => w.id === pinnedWallpaperId)
+      ? existingCatalog.filter(
+          (w) => w.id === pinnedWallpaperId && w.source === incomingSource
+        )
+      : [];
+
   const fallbacks = FALLBACK_WALLPAPERS.map((fb) => existingById.get(fb.id) ?? fb);
 
-  // Deduplicate by id while preserving priority order: custom -> fresh incoming -> other remote -> fallbacks
+  // Deduplicate by id while preserving priority order:
+  // custom -> fresh incoming -> preserved pinned remote -> other remote -> fallbacks
   const seen = new Set<string>();
   const combined: WallpaperItem[] = [];
-  for (const list of [customItems, mergedIncoming, otherRemoteItems, fallbacks]) {
+  for (const list of [
+    customItems,
+    mergedIncoming,
+    pinnedSameSource,
+    otherRemoteItems,
+    fallbacks,
+  ]) {
     for (const item of list) {
       if (seen.has(item.id)) continue;
       seen.add(item.id);
@@ -156,6 +191,59 @@ function buildMergedCatalog(
     }
   }
   return combined;
+}
+
+function resolveActiveWallpaperAfterSync(params: {
+  catalog: WallpaperItem[];
+  source: 'bing' | 'unsplash';
+  activeWallpaperId: string;
+  pinnedWallpaperId: string | null;
+  lastDailyWallpaperKey: string | null;
+  forceSwitchToLatest: boolean;
+}): {
+  activeWallpaperId: string;
+  lastDailyWallpaperKey: string | null;
+} {
+  const {
+    catalog,
+    source,
+    activeWallpaperId,
+    pinnedWallpaperId,
+    lastDailyWallpaperKey,
+    forceSwitchToLatest,
+  } = params;
+
+  const firstIncoming = catalog.find((w) => w.source === source) ?? catalog[0];
+  if (!firstIncoming) {
+    return { activeWallpaperId, lastDailyWallpaperKey };
+  }
+
+  const dailyKey = computeDailyWallpaperKey(source, firstIncoming);
+  const isPinnedValid = Boolean(
+    pinnedWallpaperId && catalog.some((w) => w.id === pinnedWallpaperId)
+  );
+  const isActiveValid = catalog.some((w) => w.id === activeWallpaperId);
+  const isOnFallback = FALLBACK_WALLPAPERS.some((fb) => fb.id === activeWallpaperId);
+  const isNewDailyPhoto = lastDailyWallpaperKey !== dailyKey;
+
+  if (isPinnedValid) {
+    return {
+      activeWallpaperId: isActiveValid ? activeWallpaperId : pinnedWallpaperId!,
+      lastDailyWallpaperKey,
+    };
+  }
+
+  if (forceSwitchToLatest || isOnFallback || !isActiveValid || isNewDailyPhoto) {
+    return {
+      activeWallpaperId: firstIncoming.id,
+      lastDailyWallpaperKey: dailyKey,
+    };
+  }
+
+  return {
+    activeWallpaperId,
+    lastDailyWallpaperKey,
+  };
 }
 
 async function finalizeWallpaperSync(
@@ -166,28 +254,24 @@ async function finalizeWallpaperSync(
   const state = await readPersistedState();
   if (incoming.length === 0) return state;
 
-  const catalog = buildMergedCatalog(state.wallpaperCatalog, incoming, source);
+  const catalog = buildMergedCatalog(
+    state.wallpaperCatalog,
+    incoming,
+    source,
+    state.pinnedWallpaperId
+  );
 
-  let activeWallpaperId = state.activeWallpaperId;
-  const pinnedId = state.pinnedWallpaperId;
-  const isPinnedValid = Boolean(pinnedId && catalog.some((w) => w.id === pinnedId));
-  const isOnFallback = FALLBACK_WALLPAPERS.some((fb) => fb.id === activeWallpaperId);
-  const firstIncoming = catalog.find((w) => w.source === source) ?? catalog[0];
-
-  if (!isPinnedValid) {
-    if (
-      forceSwitchToLatest ||
-      isOnFallback ||
-      !catalog.some((w) => w.id === activeWallpaperId)
-    ) {
-      activeWallpaperId = firstIncoming.id;
-    }
-  } else if (!catalog.some((w) => w.id === activeWallpaperId)) {
-    activeWallpaperId = pinnedId!;
-  }
+  const preliminary = resolveActiveWallpaperAfterSync({
+    catalog,
+    source,
+    activeWallpaperId: state.activeWallpaperId,
+    pinnedWallpaperId: state.pinnedWallpaperId,
+    lastDailyWallpaperKey: state.lastDailyWallpaperKey,
+    forceSwitchToLatest,
+  });
 
   // Download + decode via createImageBitmap + analyze active wallpaper in IndexedDB (outside lock)
-  const activeIdx = catalog.findIndex((w) => w.id === activeWallpaperId);
+  const activeIdx = catalog.findIndex((w) => w.id === preliminary.activeWallpaperId);
   let analyzedActive: WallpaperItem | null = null;
   if (activeIdx >= 0 && catalog[activeIdx].source !== 'custom') {
     try {
@@ -198,35 +282,31 @@ async function finalizeWallpaperSync(
     }
   }
 
+  const syncedAt = Date.now();
+
   // Re-merge against the latest catalog inside the lock so concurrent custom uploads/deletes/pins are preserved
   const nextState = await mutatePersistedState((latestBeforeWrite) => {
-    const freshCatalog = buildMergedCatalog(latestBeforeWrite.wallpaperCatalog, incoming, source).map(
-      (item) => (analyzedActive && item.id === analyzedActive.id ? analyzedActive : item)
-    );
-    const latestPinned = latestBeforeWrite.pinnedWallpaperId;
-    const latestPinnedValid = Boolean(
-      latestPinned && freshCatalog.some((w) => w.id === latestPinned)
-    );
-    const latestActiveValid = freshCatalog.some(
-      (w) => w.id === latestBeforeWrite.activeWallpaperId
-    );
-    const latestOnFallback = FALLBACK_WALLPAPERS.some(
-      (fb) => fb.id === latestBeforeWrite.activeWallpaperId
-    );
-    const firstFreshIncoming = freshCatalog.find((w) => w.source === source) ?? freshCatalog[0];
+    const freshCatalog = buildMergedCatalog(
+      latestBeforeWrite.wallpaperCatalog,
+      incoming,
+      source,
+      latestBeforeWrite.pinnedWallpaperId
+    ).map((item) => (analyzedActive && item.id === analyzedActive.id ? analyzedActive : item));
 
-    let resolvedActiveId = latestBeforeWrite.activeWallpaperId;
-    if (!latestPinnedValid) {
-      if (forceSwitchToLatest || latestOnFallback || !latestActiveValid) {
-        resolvedActiveId = firstFreshIncoming.id;
-      }
-    } else if (!latestActiveValid) {
-      resolvedActiveId = latestPinned!;
-    }
+    const resolved = resolveActiveWallpaperAfterSync({
+      catalog: freshCatalog,
+      source,
+      activeWallpaperId: latestBeforeWrite.activeWallpaperId,
+      pinnedWallpaperId: latestBeforeWrite.pinnedWallpaperId,
+      lastDailyWallpaperKey: latestBeforeWrite.lastDailyWallpaperKey,
+      forceSwitchToLatest,
+    });
 
     return {
       ...latestBeforeWrite,
-      activeWallpaperId: resolvedActiveId,
+      activeWallpaperId: resolved.activeWallpaperId,
+      lastDailyWallpaperKey: resolved.lastDailyWallpaperKey,
+      lastWallpaperSyncAt: syncedAt,
       wallpaperCatalog: freshCatalog,
     };
   });
@@ -255,19 +335,93 @@ async function finalizeWallpaperSync(
   return nextState;
 }
 
+function runCoalescedWallpaperSync(
+  force: boolean,
+  task: () => Promise<PersistedAppState>
+): Promise<PersistedAppState> {
+  if (!force && inFlightWallpaperSync) {
+    return inFlightWallpaperSync;
+  }
+  const pending = task().finally(() => {
+    if (inFlightWallpaperSync === pending) {
+      inFlightWallpaperSync = null;
+    }
+  });
+  if (!force) {
+    inFlightWallpaperSync = pending;
+  }
+  return pending;
+}
+
 async function refreshBingWallpapers(forceSwitchToLatest = false): Promise<PersistedAppState> {
-  const freshBing = await fetchBingCatalog();
-  return finalizeWallpaperSync(freshBing, 'bing', forceSwitchToLatest);
+  return runCoalescedWallpaperSync(forceSwitchToLatest, async () => {
+    const state = await readPersistedState();
+    if (!forceSwitchToLatest) {
+      const todayKey = getLocalDateKey();
+      const latestBing = state.wallpaperCatalog.find((w) => w.source === 'bing');
+      const hasTodayBing = Boolean(latestBing?.dateKey && latestBing.dateKey >= todayKey);
+      const isPinnedValid = Boolean(
+        state.pinnedWallpaperId &&
+          state.wallpaperCatalog.some((w) => w.id === state.pinnedWallpaperId)
+      );
+      const alreadyAppliedToday = Boolean(
+        hasTodayBing &&
+          latestBing &&
+          (isPinnedValid ||
+            state.lastDailyWallpaperKey === computeDailyWallpaperKey('bing', latestBing))
+      );
+      if (alreadyAppliedToday) {
+        return state;
+      }
+
+      const recentlySynced =
+        state.lastWallpaperSyncAt > 0 &&
+        Date.now() - state.lastWallpaperSyncAt < WALLPAPER_REFRESH_COOLDOWN_MS;
+      if (!hasTodayBing && recentlySynced) {
+        return state;
+      }
+    }
+
+    const freshBing = await fetchBingCatalog();
+    return finalizeWallpaperSync(freshBing, 'bing', forceSwitchToLatest);
+  });
 }
 
 async function refreshUnsplashWallpapers(forceSwitchToLatest = false): Promise<PersistedAppState> {
-  const state = await readPersistedState();
-  const key = state.settings.unsplashAccessKey.trim();
-  if (!key) {
-    throw new Error('Add your Unsplash Access Key in Settings first.');
-  }
-  const freshUnsplash = await fetchUnsplashCatalog(key, state.settings.unsplashQuery);
-  return finalizeWallpaperSync(freshUnsplash, 'unsplash', forceSwitchToLatest);
+  return runCoalescedWallpaperSync(forceSwitchToLatest, async () => {
+    const state = await readPersistedState();
+    const key = state.settings.unsplashAccessKey.trim();
+    if (!key) {
+      throw new Error('Add your Unsplash Access Key in Settings first.');
+    }
+
+    if (!forceSwitchToLatest) {
+      const todayKey = getLocalDateKey();
+      const todayDailyKey = `unsplash:${todayKey}`;
+      const hasUnsplash = state.wallpaperCatalog.some((w) => w.source === 'unsplash');
+      const isPinnedValid = Boolean(
+        state.pinnedWallpaperId &&
+          state.wallpaperCatalog.some((w) => w.id === state.pinnedWallpaperId)
+      );
+      const syncedToday =
+        state.lastWallpaperSyncAt > 0 &&
+        getLocalDateKey(new Date(state.lastWallpaperSyncAt)) === todayKey;
+
+      if (hasUnsplash && (state.lastDailyWallpaperKey === todayDailyKey || (isPinnedValid && syncedToday))) {
+        return state;
+      }
+
+      const recentlySynced =
+        state.lastWallpaperSyncAt > 0 &&
+        Date.now() - state.lastWallpaperSyncAt < WALLPAPER_REFRESH_COOLDOWN_MS;
+      if (hasUnsplash && recentlySynced) {
+        return state;
+      }
+    }
+
+    const freshUnsplash = await fetchUnsplashCatalog(key, state.settings.unsplashQuery);
+    return finalizeWallpaperSync(freshUnsplash, 'unsplash', forceSwitchToLatest);
+  });
 }
 
 async function switchToNextWallpaper(): Promise<WallpaperItem> {
@@ -852,6 +1006,19 @@ async function clearBlockedDomainSnooze(rawDomain: string): Promise<void> {
 // Top-level synchronous MV3 event registrations (survives SW restart)
 // ============================================================================
 
+async function refreshConfiguredDailyWallpapers(
+  force = false
+): Promise<PersistedAppState> {
+  const state = await readPersistedState();
+  if (
+    state.settings.wallpaperProvider === 'unsplash' &&
+    state.settings.unsplashAccessKey.trim()
+  ) {
+    return refreshUnsplashWallpapers(force);
+  }
+  return refreshBingWallpapers(force);
+}
+
 chrome.runtime.onInstalled.addListener(async (details) => {
   try {
     if (details.reason === 'install') {
@@ -863,7 +1030,7 @@ chrome.runtime.onInstalled.addListener(async (details) => {
     await ensureAlarms();
     await reconcilePomodoroAlarm();
     await syncSiteBlockerRules();
-    await Promise.allSettled([refreshWeather(true), refreshBingWallpapers(false)]);
+    await Promise.allSettled([refreshWeather(true), refreshConfiguredDailyWallpapers(false)]);
   } catch (err) {
     console.error('[SW] onInstalled error:', err);
   }
@@ -874,12 +1041,7 @@ chrome.runtime.onStartup.addListener(async () => {
     await ensureAlarms();
     await reconcilePomodoroAlarm();
     await syncSiteBlockerRules();
-    const state = await readPersistedState();
-    const wallpaperTask =
-      state.settings.wallpaperProvider === 'unsplash' && state.settings.unsplashAccessKey.trim()
-        ? refreshUnsplashWallpapers(false)
-        : refreshBingWallpapers(false);
-    await Promise.allSettled([refreshWeather(false), wallpaperTask]);
+    await Promise.allSettled([refreshWeather(false), refreshConfiguredDailyWallpapers(false)]);
   } catch (err) {
     console.error('[SW] onStartup error:', err);
   }
@@ -913,15 +1075,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     if (alarm.name === ALARM_WEATHER) {
       await refreshWeather(true);
     } else if (alarm.name === ALARM_WALLPAPERS) {
-      const state = await readPersistedState();
-      if (
-        state.settings.wallpaperProvider === 'unsplash' &&
-        state.settings.unsplashAccessKey.trim()
-      ) {
-        await refreshUnsplashWallpapers(false);
-      } else {
-        await refreshBingWallpapers(false);
-      }
+      await refreshConfiguredDailyWallpapers(false);
     } else if (alarm.name === ALARM_POMODORO) {
       await checkAndCompletePomodoro();
     } else if (alarm.name === ALARM_BLOCKER_SNOOZE) {

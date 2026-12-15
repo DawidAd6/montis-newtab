@@ -203,6 +203,8 @@ export const DEFAULT_PERSISTED_STATE: PersistedAppState = {
   links: DEFAULT_LINKS,
   activeWallpaperId: FALLBACK_WALLPAPERS[0].id,
   pinnedWallpaperId: null,
+  lastDailyWallpaperKey: null,
+  lastWallpaperSyncAt: 0,
   wallpaperCatalog: FALLBACK_WALLPAPERS,
   weatherCache: null,
   quotes: DEFAULT_QUOTES,

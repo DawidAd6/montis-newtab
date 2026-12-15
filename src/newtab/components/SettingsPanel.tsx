@@ -68,6 +68,8 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
   const links = useAppStore((s) => s.links);
   const activeWallpaperId = useAppStore((s) => s.activeWallpaperId);
   const pinnedWallpaperId = useAppStore((s) => s.pinnedWallpaperId);
+  const lastDailyWallpaperKey = useAppStore((s) => s.lastDailyWallpaperKey);
+  const lastWallpaperSyncAt = useAppStore((s) => s.lastWallpaperSyncAt);
   const wallpaperCatalog = useAppStore((s) => s.wallpaperCatalog);
   const weatherCache = useAppStore((s) => s.weatherCache);
   const quotes = useAppStore((s) => s.quotes);
@@ -195,6 +197,8 @@ export function SettingsPanel({ isOpen, onClose }: SettingsPanelProps) {
       links,
       activeWallpaperId,
       pinnedWallpaperId,
+      lastDailyWallpaperKey,
+      lastWallpaperSyncAt,
       wallpaperCatalog,
       weatherCache,
       quotes,

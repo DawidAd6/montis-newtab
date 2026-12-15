@@ -165,6 +165,8 @@ function extractPersisted(state: AppStoreState): PersistedAppState {
     links: state.links,
     activeWallpaperId: state.activeWallpaperId,
     pinnedWallpaperId: state.pinnedWallpaperId,
+    lastDailyWallpaperKey: state.lastDailyWallpaperKey,
+    lastWallpaperSyncAt: state.lastWallpaperSyncAt,
     wallpaperCatalog: state.wallpaperCatalog,
     weatherCache: state.weatherCache,
     quotes: state.quotes,
@@ -285,8 +287,12 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     if (persisted.pomodoro.status === 'running') {
       void sendSwMessage({ type: 'POMODORO_CHECK' });
     }
-    const hasBing = persisted.wallpaperCatalog.some((w) => w.source === 'bing');
-    if (!hasBing && persisted.settings.wallpaperProvider === 'bing') {
+    if (
+      persisted.settings.wallpaperProvider === 'unsplash' &&
+      persisted.settings.unsplashAccessKey.trim()
+    ) {
+      void sendSwMessage({ type: 'REFRESH_UNSPLASH', force: false });
+    } else {
       void sendSwMessage({ type: 'REFRESH_WALLPAPERS', force: false });
     }
   },
