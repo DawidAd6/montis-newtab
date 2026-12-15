@@ -15,6 +15,8 @@ interface BingArchiveResponse {
 
 const BING_ARCHIVE_URL =
   'https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=8&mkt=en-US';
+const BING_UHD_SUFFIX = '_UHD.jpg';
+const BING_1080P_SUFFIX = '_1920x1080.jpg';
 
 const PLACE_CONNECTORS = new Set([
   'de',
@@ -166,7 +168,7 @@ export async function fetchBingCatalog(): Promise<WallpaperItem[]> {
         title: img.title?.trim(),
         copyright: img.copyright?.trim(),
         location: parseBingLocation(img.copyright, img.title),
-        imageUrl: `https://www.bing.com${img.urlbase}_1920x1080.jpg`,
+        imageUrl: `https://www.bing.com${img.urlbase}${BING_UHD_SUFFIX}`,
         palette: DEFAULT_PALETTE,
       };
     });
@@ -177,8 +179,12 @@ export async function fetchBingCatalog(): Promise<WallpaperItem[]> {
  * PhotoMatchPalette + 32px WebP LQIP using createImageBitmap + OffscreenCanvas
  * (100% MV3 Service Worker safe — never uses DOM `new Image()`).
  */
-export async function cacheAndAnalyzeWallpaper(item: WallpaperItem): Promise<WallpaperItem> {
-  let blob = await getWallpaperBlob(item.id);
+export async function cacheAndAnalyzeWallpaper(
+  item: WallpaperItem,
+  options?: { forceRefetch?: boolean }
+): Promise<WallpaperItem> {
+  let blob = options?.forceRefetch ? undefined : await getWallpaperBlob(item.id);
+  let resolvedImageUrl = item.imageUrl;
 
   if (!blob) {
     if (item.source === 'custom') {
@@ -186,7 +192,18 @@ export async function cacheAndAnalyzeWallpaper(item: WallpaperItem): Promise<Wal
     }
     const fetchUrl =
       item.source === 'fallback' ? chrome.runtime.getURL(item.imageUrl) : item.imageUrl;
-    const res = await fetch(fetchUrl);
+    let res = await fetch(fetchUrl);
+
+    // Gracefully fall back from Bing 4K UHD to 1080p if a specific photo lacks a UHD asset
+    if (!res.ok && item.source === 'bing' && fetchUrl.endsWith(BING_UHD_SUFFIX)) {
+      const fallbackUrl = fetchUrl.slice(0, -BING_UHD_SUFFIX.length) + BING_1080P_SUFFIX;
+      const fallbackRes = await fetch(fallbackUrl);
+      if (fallbackRes.ok) {
+        res = fallbackRes;
+        resolvedImageUrl = fallbackUrl;
+      }
+    }
+
     if (!res.ok) {
       throw new Error(`Failed to fetch wallpaper ${item.id}: HTTP ${res.status}`);
     }
@@ -196,18 +213,21 @@ export async function cacheAndAnalyzeWallpaper(item: WallpaperItem): Promise<Wal
     }
   }
 
+  const nextItem: WallpaperItem =
+    resolvedImageUrl === item.imageUrl ? item : { ...item, imageUrl: resolvedImageUrl };
+
   // Skip re-analysis if we already have an LQIP and non-default palette
-  if (item.lqip && item.palette.wallY !== DEFAULT_PALETTE.wallY) {
-    return item;
+  if (nextItem.lqip && nextItem.palette.wallY !== DEFAULT_PALETTE.wallY) {
+    return nextItem;
   }
 
   const bitmap = await createImageBitmap(blob);
   try {
     const { palette, lqip } = await analyzeImageBitmap(bitmap);
     return {
-      ...item,
+      ...nextItem,
       palette,
-      lqip: lqip || item.lqip,
+      lqip: lqip || nextItem.lqip,
     };
   } finally {
     bitmap.close();

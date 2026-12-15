@@ -40,7 +40,7 @@ import type {
   TabStashCollection,
   WallpaperItem,
 } from '../shared/types';
-import { pruneWallpaperBlobs } from '../shared/wallpaperDb';
+import { deleteWallpaperBlob, pruneWallpaperBlobs } from '../shared/wallpaperDb';
 
 const ALARM_WEATHER = 'montis-refresh-weather';
 const ALARM_WALLPAPERS = 'montis-refresh-wallpapers';
@@ -166,9 +166,13 @@ function buildMergedCatalog(
   // Preserve a pinned wallpaper from incomingSource even after it ages out of the latest remote batch
   const pinnedSameSource =
     pinnedWallpaperId && !mergedIncoming.some((w) => w.id === pinnedWallpaperId)
-      ? existingCatalog.filter(
-          (w) => w.id === pinnedWallpaperId && w.source === incomingSource
-        )
+      ? existingCatalog
+          .filter((w) => w.id === pinnedWallpaperId && w.source === incomingSource)
+          .map((w) =>
+            w.source === 'bing' && w.imageUrl.endsWith('_1920x1080.jpg')
+              ? { ...w, imageUrl: w.imageUrl.replace(/_1920x1080\.jpg$/, '_UHD.jpg') }
+              : w
+          )
       : [];
 
   const fallbacks = FALLBACK_WALLPAPERS.map((fb) => existingById.get(fb.id) ?? fb);
@@ -261,6 +265,18 @@ async function finalizeWallpaperSync(
     state.pinnedWallpaperId
   );
 
+  // Evict stale cached blobs when an existing wallpaper's imageUrl upgrades (e.g. Bing 1080p -> 4K UHD)
+  const previousUrlById = new Map(state.wallpaperCatalog.map((w) => [w.id, w.imageUrl]));
+  const upgradedIds = catalog
+    .filter((item) => {
+      const prevUrl = previousUrlById.get(item.id);
+      return Boolean(prevUrl && prevUrl !== item.imageUrl);
+    })
+    .map((item) => item.id);
+  if (upgradedIds.length > 0) {
+    await Promise.allSettled(upgradedIds.map((id) => deleteWallpaperBlob(id)));
+  }
+
   const preliminary = resolveActiveWallpaperAfterSync({
     catalog,
     source,
@@ -275,7 +291,10 @@ async function finalizeWallpaperSync(
   let analyzedActive: WallpaperItem | null = null;
   if (activeIdx >= 0 && catalog[activeIdx].source !== 'custom') {
     try {
-      analyzedActive = await cacheAndAnalyzeWallpaper(catalog[activeIdx]);
+      const activeUpgraded = upgradedIds.includes(catalog[activeIdx].id);
+      analyzedActive = await cacheAndAnalyzeWallpaper(catalog[activeIdx], {
+        forceRefetch: activeUpgraded,
+      });
       catalog[activeIdx] = analyzedActive;
     } catch (err) {
       console.warn(`[SW] Failed to cache active ${source} wallpaper:`, err);
@@ -359,13 +378,18 @@ async function refreshBingWallpapers(forceSwitchToLatest = false): Promise<Persi
     if (!forceSwitchToLatest) {
       const todayKey = getLocalDateKey();
       const latestBing = state.wallpaperCatalog.find((w) => w.source === 'bing');
+      const hasAnyUhdBing = state.wallpaperCatalog.some(
+        (w) => w.source === 'bing' && w.imageUrl.endsWith('_UHD.jpg')
+      );
+      const needsUhdMigration = Boolean(latestBing && !hasAnyUhdBing);
       const hasTodayBing = Boolean(latestBing?.dateKey && latestBing.dateKey >= todayKey);
       const isPinnedValid = Boolean(
         state.pinnedWallpaperId &&
           state.wallpaperCatalog.some((w) => w.id === state.pinnedWallpaperId)
       );
       const alreadyAppliedToday = Boolean(
-        hasTodayBing &&
+        !needsUhdMigration &&
+          hasTodayBing &&
           latestBing &&
           (isPinnedValid ||
             state.lastDailyWallpaperKey === computeDailyWallpaperKey('bing', latestBing))
@@ -377,7 +401,7 @@ async function refreshBingWallpapers(forceSwitchToLatest = false): Promise<Persi
       const recentlySynced =
         state.lastWallpaperSyncAt > 0 &&
         Date.now() - state.lastWallpaperSyncAt < WALLPAPER_REFRESH_COOLDOWN_MS;
-      if (!hasTodayBing && recentlySynced) {
+      if (!needsUhdMigration && !hasTodayBing && recentlySynced) {
         return state;
       }
     }

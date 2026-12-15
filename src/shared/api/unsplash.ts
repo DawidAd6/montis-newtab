@@ -3,6 +3,8 @@ import type { WallpaperItem } from '../types';
 
 interface UnsplashPhotoRecord {
   id: string;
+  width?: number;
+  height?: number;
   description?: string | null;
   alt_description?: string | null;
   urls?: {
@@ -33,9 +35,24 @@ function buildUnsplashLocation(photo: UnsplashPhotoRecord): string {
 function buildUnsplashImageUrl(photo: UnsplashPhotoRecord): string {
   if (photo.urls?.raw) {
     const sep = photo.urls.raw.includes('?') ? '&' : '?';
-    return `${photo.urls.raw}${sep}w=1920&q=85&fit=max&fm=jpg`;
+    return `${photo.urls.raw}${sep}w=3840&q=88&fit=max&fm=webp`;
   }
   return photo.urls?.regular || photo.urls?.full || '';
+}
+
+const MIN_WIDESCREEN_RATIO = 1.3;
+const MAX_UNSPLASH_BATCH = 6;
+
+function getPhotoAspectRatio(photo: UnsplashPhotoRecord): number | null {
+  if (
+    typeof photo.width === 'number' &&
+    typeof photo.height === 'number' &&
+    photo.width > 0 &&
+    photo.height > 0
+  ) {
+    return photo.width / photo.height;
+  }
+  return null;
 }
 
 /**
@@ -48,7 +65,7 @@ function buildUnsplashImageUrl(photo: UnsplashPhotoRecord): string {
 export function buildUnsplashRandomParams(rawQuery: string): URLSearchParams {
   const cleanQuery = rawQuery.trim() || 'minimalist landscape';
   const params = new URLSearchParams({
-    count: '6',
+    count: '10',
     orientation: 'landscape',
     content_filter: 'high',
   });
@@ -114,7 +131,22 @@ export async function fetchUnsplashCatalog(
   const raw = (await res.json()) as UnsplashPhotoRecord | UnsplashPhotoRecord[];
   const list = Array.isArray(raw) ? raw : [raw];
 
-  return list
+  // Prefer comfortable desktop widescreen framing (>= 1.3) while gracefully falling back
+  // to any landscape photo (width > height) for small custom collections.
+  const widescreen = list.filter((photo) => {
+    const ratio = getPhotoAspectRatio(photo);
+    return ratio === null || ratio >= MIN_WIDESCREEN_RATIO;
+  });
+  const landscape = list.filter((photo) => {
+    const ratio = getPhotoAspectRatio(photo);
+    return ratio === null || ratio > 1;
+  });
+  const selected = (widescreen.length > 0 ? widescreen : landscape.length > 0 ? landscape : list).slice(
+    0,
+    MAX_UNSPLASH_BATCH
+  );
+
+  return selected
     .map((photo): WallpaperItem | null => {
       const imageUrl = buildUnsplashImageUrl(photo);
       if (!photo.id || !imageUrl) return null;
